@@ -1,0 +1,61 @@
+# ==============================================================================
+# ArxOS Default Daemon AppArmor Profile
+# Profile: arxos-daemon-default
+# Purpose: Strict baseline constraints for generic user-space daemons.
+# ==============================================================================
+
+abi <abi/3.0>,
+
+include <tunables/global>
+
+profile arxos-daemon-default {
+  include <abstractions/base>
+
+  # --------------------------------------------------------------------------
+  # Capability Restrictions
+  # --------------------------------------------------------------------------
+  deny capability sys_admin,
+  deny capability sys_rawio,
+  deny capability sys_module,
+  deny capability sys_ptrace,
+  deny capability net_raw,
+
+  # --------------------------------------------------------------------------
+  # Sensitive System Files
+  # --------------------------------------------------------------------------
+  deny /proc/kcore rwklx,
+  deny /proc/kallsyms rwklx,
+  deny /sys/firmware/** rwklx,
+
+  # --------------------------------------------------------------------------
+  # Network Restrictions
+  # --------------------------------------------------------------------------
+  deny network raw,
+  deny network packet,
+  
+  # Allow standard inet stream and dgram sockets
+  network inet stream,
+  network inet dgram,
+  network inet6 stream,
+  network inet6 dgram,
+
+  # --------------------------------------------------------------------------
+  # Dangerous Operations
+  # --------------------------------------------------------------------------
+  deny mount,
+  deny umount,
+  deny pivot_root,
+  deny ptrace,
+
+  # --------------------------------------------------------------------------
+  # File Access Rules
+  # --------------------------------------------------------------------------
+  # Allow read access to configuration, libraries, and shared data
+  /etc/** r,
+  /usr/lib/** r,
+  /usr/share/** r,
+
+  # Allow read-write access to ArxOS specific log and run directories
+  /var/log/arxos/** rw,
+  /run/arxos/** rw,
+}

@@ -1,0 +1,70 @@
+# ==============================================================================
+# ArxOS Nmap AppArmor Profile
+# Profile: nmap
+# Purpose: Profile for Nmap network scanning tool (similar to Kali Linux)
+# ==============================================================================
+
+abi <abi/3.0>,
+
+include <tunables/global>
+
+profile nmap /usr/bin/nmap {
+  include <abstractions/base>
+  include <abstractions/nameservice>
+  include <abstractions/openssl>
+
+  # --------------------------------------------------------------------------
+  # Capability Restrictions
+  # --------------------------------------------------------------------------
+  deny capability sys_admin,
+  deny capability sys_rawio,
+  deny capability sys_module,
+  deny capability sys_ptrace,
+
+  # --------------------------------------------------------------------------
+  # Network Access (required for scanning)
+  # --------------------------------------------------------------------------
+  network inet stream,
+  network inet dgram,
+  network inet raw,
+  network inet6 stream,
+  network inet6 dgram,
+  network inet6 raw,
+  network packet,
+
+  # --------------------------------------------------------------------------
+  # Nmap Binary and Scripts
+  # --------------------------------------------------------------------------
+  /usr/bin/nmap ixr,
+  /usr/bin/nmap-*, ixr,
+  /usr/share/nmap/** r,
+  /usr/lib/nmap/** r,
+
+  # --------------------------------------------------------------------------
+  # Configuration and Data
+  # --------------------------------------------------------------------------
+  owner /home/**/.nmap/** rw,
+  owner /tmp/** rw,
+  owner /var/tmp/** rw,
+  /etc/nmap/** r,
+
+  # --------------------------------------------------------------------------
+  # Deny Dangerous Operations
+  # --------------------------------------------------------------------------
+  deny mount,
+  deny umount,
+  deny pivot_root,
+  deny ptrace,
+  deny /proc/kcore rwklx,
+  deny /proc/kallsyms rwklx,
+  deny /sys/firmware/** rwklx,
+
+  # --------------------------------------------------------------------------
+  # Output Files
+  # --------------------------------------------------------------------------
+  owner /home/** rw,
+  owner /**.nse rw,
+  owner /**.xml rw,
+  owner /**.gnmap rw,
+  owner /**.nmap rw,
+}

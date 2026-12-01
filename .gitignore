@@ -1,0 +1,23 @@
+# ArxOS Build Artifacts
+build/
+output/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Editor
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Compiled eBPF objects
+*.bpf.o
+security/ebpf_monitor

@@ -1,0 +1,79 @@
+# ==============================================================================
+# ArxOS Firefox AppArmor Profile
+# Profile: firefox
+# Purpose: Constrained profile for Mozilla Firefox web browser
+# ==============================================================================
+
+abi <abi/3.0>,
+
+include <tunables/global>
+
+profile firefox /usr/lib/firefox/firefox {
+  include <abstractions/base>
+  include <abstractions/gnome>
+  include <abstractions/fonts>
+  include <abstractions/ibus>
+  include <abstractions/nameservice>
+  include <abstractions/p11-kit>
+  include <abstractions/openssl>
+  include <abstractions/ssl_certs>
+  include <abstractions/user-download-strict>
+
+  # --------------------------------------------------------------------------
+  # Capability Restrictions
+  # --------------------------------------------------------------------------
+  deny capability sys_admin,
+  deny capability sys_rawio,
+  deny capability sys_module,
+  deny capability sys_ptrace,
+
+  # --------------------------------------------------------------------------
+  # Network Access (required for web browsing)
+  # --------------------------------------------------------------------------
+  network inet stream,
+  network inet dgram,
+  network inet6 stream,
+  network inet6 dgram,
+
+  # --------------------------------------------------------------------------
+  # Firefox Binary and Libraries
+  # --------------------------------------------------------------------------
+  /usr/lib/firefox/** ixr,
+  /usr/lib/firefox/firefox ixr,
+  /usr/lib/firefox/firefox-bin ixr,
+
+  # --------------------------------------------------------------------------
+  # Configuration and Data
+  # --------------------------------------------------------------------------
+  owner /home/**/.mozilla/** rw,
+  owner /home/**/.cache/mozilla/** rw,
+  owner /home/**/.config/gtk-*/** rw,
+  owner /home/**/.local/share/** rw,
+  owner /tmp/** rw,
+  owner /var/tmp/** rw,
+
+  # --------------------------------------------------------------------------
+  # Graphics and Wayland/X11
+  # --------------------------------------------------------------------------
+  /run/user/*/wayland-* rw,
+  /run/user/*/pulse/native rw,
+  /dev/dri/** rw,
+  /dev/shm/** rw,
+
+  # --------------------------------------------------------------------------
+  # Deny Dangerous Operations
+  # --------------------------------------------------------------------------
+  deny mount,
+  deny umount,
+  deny pivot_root,
+  deny ptrace,
+  deny /proc/kcore rwklx,
+  deny /proc/kallsyms rwklx,
+  deny /sys/firmware/** rwklx,
+
+  # --------------------------------------------------------------------------
+  # File Downloads
+  # --------------------------------------------------------------------------
+  owner /home/*/Downloads/** rw,
+  owner /home/*/Desktop/** rw,
+}
