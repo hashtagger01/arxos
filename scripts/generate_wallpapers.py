@@ -7,7 +7,11 @@ import random
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 
-output_dir = "/mnt/e/custom-linux-distribution/assets/wallpapers"
+output_dir = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "assets",
+    "wallpapers",
+)
 os.makedirs(output_dir, exist_ok=True)
 W, H = 1920, 1080
 

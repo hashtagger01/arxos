@@ -49,13 +49,23 @@ fi
 declare -a JSON_RESULTS=()
 
 # Helper functions
+json_escape() {
+    local value="$1"
+    value="${value//\\/\\\\}"
+    value="${value//\"/\\\"}"
+    value="${value//$'\n'/\\n}"
+    value="${value//$'\r'/\\r}"
+    value="${value//$'\t'/\\t}"
+    printf '%s' "$value"
+}
+
 log_pass() {
     local msg="$1"
     PASS_COUNT=$((PASS_COUNT + 1))
     if [ "$JSON_MODE" -eq 0 ]; then
         echo -e "[${C_PASS}PASS${C_RESET}] $msg"
     else
-        JSON_RESULTS+=("{\"status\":\"PASS\",\"msg\":\"$msg\"}")
+        JSON_RESULTS+=("{\"status\":\"PASS\",\"msg\":\"$(json_escape "$msg")\"}")
     fi
 }
 
@@ -65,7 +75,7 @@ log_fail() {
     if [ "$JSON_MODE" -eq 0 ]; then
         echo -e "[${C_FAIL}FAIL${C_RESET}] $msg"
     else
-        JSON_RESULTS+=("{\"status\":\"FAIL\",\"msg\":\"$msg\"}")
+        JSON_RESULTS+=("{\"status\":\"FAIL\",\"msg\":\"$(json_escape "$msg")\"}")
     fi
 }
 
@@ -75,7 +85,7 @@ log_warn() {
     if [ "$JSON_MODE" -eq 0 ]; then
         echo -e "[${C_WARN}WARN${C_RESET}] $msg"
     else
-        JSON_RESULTS+=("{\"status\":\"WARN\",\"msg\":\"$msg\"}")
+        JSON_RESULTS+=("{\"status\":\"WARN\",\"msg\":\"$(json_escape "$msg")\"}")
     fi
 }
 
@@ -137,7 +147,11 @@ check_sysctl_eq "kernel.dmesg_restrict" "1"
 check_sysctl_ge "kernel.perf_event_paranoid" "2"
 check_sysctl_ge "kernel.yama.ptrace_scope" "1"
 check_sysctl_eq "kernel.unprivileged_bpf_disabled" "1"
-check_sysctl_eq "kernel.kexec_load_disabled" "1"
+if [ -e /proc/sys/kernel/kexec_load_disabled ]; then
+    check_sysctl_eq "kernel.kexec_load_disabled" "1"
+else
+    log_pass "kexec is unavailable in this kernel"
+fi
 check_sysctl_warn "kernel.modules_disabled" "0"
 
 # --- Section 2: Network Hardening Checks ---

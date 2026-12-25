@@ -14,6 +14,8 @@ BUILD="${ARXOS_BUILD_DIR:-/root/arxos-build}"
 ROOTFS="${BUILD}/rootfs"
 ISO_STAGE="${BUILD}/iso"
 OUTPUT="${PROJ}/output"
+CREDENTIALS_DIR="${BUILD}/secrets"
+CREDENTIALS_FILE="${CREDENTIALS_DIR}/arxos-live-credentials.txt"
 ISO_NAME="arxos-0.1.0-x86_64.iso"
 SRC="${BUILD}/sources"
 
@@ -44,15 +46,25 @@ trap cleanup EXIT INT TERM
 
 [ "$(id -u)" -eq 0 ] || die "Run as root: sudo bash $0"
 
-for cmd in wget mksquashfs xorriso cpio gzip chroot; do
+for cmd in wget mksquashfs xorriso cpio gzip xz chroot sha256sum; do
     command -v "$cmd" >/dev/null 2>&1 || die "Missing: $cmd"
 done
+if [ "${1:-}" != "--repack-only" ]; then
+    for cmd in gcc make flex bison bc xz openssl gpg tar perl python3 patch depmod nproc; do
+        command -v "$cmd" >/dev/null 2>&1 || die "Missing kernel build tool: $cmd"
+    done
+fi
 
-mkdir -p "$SRC" "$ROOTFS" "$ISO_STAGE" "$OUTPUT"
+mkdir -p "$SRC" "$ROOTFS" "$ISO_STAGE" "$OUTPUT" "$CREDENTIALS_DIR"
+chmod 0700 "$CREDENTIALS_DIR"
 
 if [ "${1:-}" = "--repack-only" ]; then
     [ -x "${ROOTFS}/bin/busybox" ] || die "Existing rootfs not found; run a full build first."
     [ -d "${ROOTFS}/lib/modules" ] || die "Kernel modules not found in existing rootfs."
+    [ -s "${ROOTFS}/etc/arxos-kernel-release" ] || die "This rootfs predates the custom-kernel pipeline; run a full build once."
+    EXPECTED_CONFIG="$(sha256sum "${PROJ}/config/kernel.config" | awk '{print $1}')"
+    [ "$(cat "${ROOTFS}/etc/arxos-kernel-config.sha256" 2>/dev/null || true)" = "$EXPECTED_CONFIG" ] || \
+        die "The kernel config changed; run a full build before repacking."
     [ -d "${ISO_STAGE}" ] || die "Existing ISO staging directory not found."
     info "Repacking existing rootfs without reinstalling Alpine packages."
 else
@@ -85,18 +97,17 @@ ${MIRROR}/v${ALPINE_VERSION}/main
 ${MIRROR}/v${ALPINE_VERSION}/community
 EOF
 
-info "Installing packages (kernel + userland + security)..."
+info "Installing packages (userland + security + installer)..."
 chroot "$ROOTFS" /bin/sh -c "
     apk update
     apk add --no-cache \
-        linux-lts \
         alpine-baselayout busybox musl musl-utils \
-        openrc eudev e2fsprogs util-linux \
+        openrc eudev e2fsprogs util-linux linux-firmware-none \
+        mkinitfs grub grub-efi grub-bios dosfstools mtools rsync kmod \
         iptables iproute2 openssh sudo \
         bash grep sed findutils coreutils less nano \
-        apparmor apparmor-utils \
-        python3 \
-        mkinitfs \
+        apparmor apparmor-utils apparmor-openrc apparmor-profiles \
+        python3 libstdc++ libgcc \
         xfce4 xfce4-skel xfce4-terminal xfce4-screenshooter mousepad \
         xorg-server xinit xf86-input-libinput xf86-video-vmware \
         mesa-dri-gallium mesa-gl \
@@ -112,17 +123,18 @@ chroot "$ROOTFS" /bin/sh -c "
         ttf-dejavu font-noto-cjk
 "
 
-# Alpine 3.21 does not publish llama.cpp. Install its server from Alpine edge
-# while keeping the installed system's normal repositories pinned to 3.21.
-cat <<EOF > "${ROOTFS}/tmp/arxos-llama-repositories"
-${MIRROR}/v${ALPINE_VERSION}/main
-${MIRROR}/v${ALPINE_VERSION}/community
-${MIRROR}/edge/main
-${MIRROR}/edge/community
-EOF
-chroot "$ROOTFS" apk --repositories-file /tmp/arxos-llama-repositories update
-chroot "$ROOTFS" apk --repositories-file /tmp/arxos-llama-repositories add --no-cache llama-server
-rm -f "${ROOTFS}/tmp/arxos-llama-repositories"
+info "Building the custom ArxOS kernel from config/kernel.config..."
+bash "${PROJ}/scripts/build_kernel.sh" 6.12.28 "$ARCH" "$BUILD"
+KERNEL_RELEASE="$(cat "${BUILD}/kernel/kernelrelease")"
+mkdir -p "${ROOTFS}/boot"
+install -m 0644 "${BUILD}/kernel/boot/vmlinuz-${KERNEL_RELEASE}" \
+    "${ROOTFS}/boot/vmlinuz-${KERNEL_RELEASE}"
+mkdir -p "${ROOTFS}/lib/modules"
+cp -a "${BUILD}/kernel/lib/modules/${KERNEL_RELEASE}" "${ROOTFS}/lib/modules/"
+printf '%s\n' "$KERNEL_RELEASE" > "${ROOTFS}/etc/arxos-kernel-release"
+sha256sum "${PROJ}/config/kernel.config" | awk '{print $1}' > \
+    "${ROOTFS}/etc/arxos-kernel-config.sha256"
+bash "${PROJ}/scripts/build_llama_server.sh" "$ROOTFS" "$PROJ" "$BUILD"
 
 info "Configuring system..."
 
@@ -157,9 +169,6 @@ fi
 chroot "$ROOTFS" /bin/sh -c "passwd -l root"
 if ! chroot "$ROOTFS" id -u arxos >/dev/null 2>&1; then
     chroot "$ROOTFS" /bin/sh -c "adduser -D -s /bin/bash arxos"
-    echo "arxos:arxos" | chroot "$ROOTFS" chpasswd
-    echo "arxos ALL=(ALL) NOPASSWD: ALL" > "${ROOTFS}/etc/sudoers.d/arxos"
-    chmod 0440 "${ROOTFS}/etc/sudoers.d/arxos"
 fi
 
 # Desktop users need access to ALSA, V4L2, evdev devices, and NetworkManager.
@@ -259,9 +268,8 @@ method=auto
 NM_CONNECTION
 chmod 0600 "${ROOTFS}/usr/share/arxos/network/arxos-wired.nmconnection"
 
-# Security components
-mkdir -p "${ROOTFS}/opt/arxos/security"
-[ -f "${PROJ}/security/ebpf_monitor.c" ] && cp "${PROJ}/security/ebpf_monitor.c" "${ROOTFS}/opt/arxos/security/"
+# Compile and enable AppArmor + eBPF in the live root filesystem.
+bash "${PROJ}/scripts/install_security.sh" "${ROOTFS}" "${PROJ}"
 
 # MOTD
 cat <<'MOTD' > "${ROOTFS}/etc/motd"
@@ -274,7 +282,7 @@ cat <<'MOTD' > "${ROOTFS}/etc/motd"
 
   ArxOS v0.1.0 — Hardened Linux Distribution
   Built by Abhinav Kumar
-  Login: arxos / arxos  |  Type 'ai --help' for AI assistant
+  Type 'ai --help' for AI assistant.
 
 MOTD
 
@@ -585,8 +593,6 @@ cache-directory=/run/lightdm/cache
 [Seat:*]
 greeter-session=lightdm-gtk-greeter
 user-session=xfce
-autologin-user=arxos
-autologin-user-timeout=0
 LIGHTDM
 
 rm -f "${ROOTFS}/etc/machine-id" "${ROOTFS}/var/lib/dbus/machine-id"
@@ -618,18 +624,20 @@ start() {
     fi
     chmod 1777 /tmp
 
-    if ! mountpoint -q /home; then
-        mount -t tmpfs -o mode=0755,nosuid,nodev,size=512m tmpfs /home || {
-            eend 1
-            return 1
-        }
-    fi
+    if [ ! -e /etc/arxos-persistent-install ]; then
+        if ! mountpoint -q /home; then
+            mount -t tmpfs -o mode=0755,nosuid,nodev,size=512m tmpfs /home || {
+                eend 1
+                return 1
+            }
+        fi
 
-    if ! mountpoint -q /var/log; then
-        mount -t tmpfs -o mode=0755,nosuid,nodev,size=64m tmpfs /var/log || {
-            eend 1
-            return 1
-        }
+        if ! mountpoint -q /var/log; then
+            mount -t tmpfs -o mode=0755,nosuid,nodev,size=64m tmpfs /var/log || {
+                eend 1
+                return 1
+            }
+        fi
     fi
 
     if ! mountpoint -q /var/lib/NetworkManager; then
@@ -639,7 +647,8 @@ start() {
         }
     fi
 
-    if ! mountpoint -q /etc/NetworkManager/system-connections; then
+    if [ ! -e /etc/arxos-persistent-install ] && \
+       ! mountpoint -q /etc/NetworkManager/system-connections; then
         mount -t tmpfs -o mode=0700,nosuid,nodev,size=4m tmpfs /etc/NetworkManager/system-connections || {
             eend 1
             return 1
@@ -652,7 +661,10 @@ start() {
     mkdir -p /home/arxos /run/lightdm/log /run/lightdm/cache /run/lightdm/home \
         /run/lightdm-data \
         /var/log/lightdm /var/log/arxos
-    cp -a /etc/skel/. /home/arxos/
+    if [ ! -e /home/arxos/.arxos-skel-applied ]; then
+        cp -a /etc/skel/. /home/arxos/
+        touch /home/arxos/.arxos-skel-applied
+    fi
     chown -R arxos:arxos /home/arxos
     chown -R lightdm:lightdm /run/lightdm/cache /run/lightdm/home /run/lightdm-data
 
@@ -671,10 +683,17 @@ start() {
     chmod 0666 /dev/ptmx /dev/pts/ptmx /dev/null /dev/zero /dev/full \
         /dev/random /dev/urandom 2>/dev/null || true
 
-    dbus-uuidgen --ensure=/run/machine-id || {
-        eend 1
-        return 1
-    }
+    if [ -e /etc/arxos-persistent-install ]; then
+        dbus-uuidgen --ensure=/etc/machine-id || {
+            eend 1
+            return 1
+        }
+    else
+        dbus-uuidgen --ensure=/run/machine-id || {
+            eend 1
+            return 1
+        }
+    fi
 
     eend 0
 }
@@ -850,6 +869,10 @@ SERVICE
 chmod 0755 "${ROOTFS}/etc/init.d/arxos-ai"
 ln -sf /etc/init.d/arxos-ai "${ROOTFS}/etc/runlevels/default/arxos-ai"
 
+bash "${PROJ}/scripts/install_live_installer.sh" "${ROOTFS}" "${PROJ}"
+bash "${PROJ}/scripts/configure_live_account.sh" \
+    "${ROOTFS}" "$CREDENTIALS_FILE"
+
 # =====================================================================
 info "===== PHASE 2: BOOT COMPONENTS ====="
 # =====================================================================
@@ -865,117 +888,8 @@ fi
 info "Kernel: $(basename "$VMLINUZ")"
 cp "$VMLINUZ" "${ISO_STAGE}/boot/vmlinuz"
 
-# Build initramfs
-info "Building initramfs..."
-INITDIR="${ROOTFS}/tmp/initramfs_build"
-rm -rf "$INITDIR"
-mkdir -p "$INITDIR"/{bin,sbin,etc,proc,sys,dev,newroot,run/media/cdrom,lib/modules}
-
-cp "${ROOTFS}/bin/busybox" "${INITDIR}/bin/" 2>/dev/null || die "busybox not found"
-
-# Copy musl dynamic linker — Alpine's busybox is dynamically linked
-mkdir -p "${INITDIR}/lib"
-cp "${ROOTFS}"/lib/ld-musl-*.so.1 "${INITDIR}/lib/" 2>/dev/null || true
-# Also link libc.musl (some systems reference this name)
-for f in "${INITDIR}"/lib/ld-musl-*.so.1; do
-    if [ -f "$f" ]; then
-        ln -sf "$(basename "$f")" "${INITDIR}/lib/libc.musl-x86_64.so.1" 2>/dev/null || true
-    fi
-done
-info "Initramfs libs: $(find "${INITDIR}/lib/" -mindepth 1 -maxdepth 1 -type f -exec basename {} \; 2>/dev/null | tr '\n' ' ')"
-
-# Copy essential kernel modules for mounting squashfs from CD-ROM
-KVER=""
-for module_dir in "${ROOTFS}/lib/modules/"*; do
-    [ -d "$module_dir" ] || continue
-    KVER="${module_dir##*/}"
-    break
-done
-if [ -n "$KVER" ] && [ -d "${ROOTFS}/lib/modules/${KVER}" ]; then
-    info "Including kernel modules for ${KVER}..."
-    mkdir -p "${INITDIR}/lib/modules/${KVER}"
-    for mod in ata_piix ahci libahci libata scsi_common scsi_mod sd_mod sr_mod cdrom loop squashfs isofs overlay; do
-        find "${ROOTFS}/lib/modules/${KVER}" -name "${mod}.ko*" -exec cp {} "${INITDIR}/lib/modules/${KVER}/" \; 2>/dev/null
-    done
-    # The kernel has CONFIG_MODULE_DECOMPRESS disabled, so unpack gzip-compressed modules.
-    for modfile in "${INITDIR}/lib/modules/${KVER}/"*.ko.gz; do
-        [ -f "$modfile" ] || continue
-        gzip -d "$modfile"
-    done
-    # Generate modules.dep in the initramfs tree so modprobe can resolve dependencies.
-    INITDIR_REL="${INITDIR#"${ROOTFS}/"}"
-    chroot "${ROOTFS}" depmod -b "/${INITDIR_REL}" "${KVER}" 2>/dev/null || true
-fi
-
-# Write init script — use printf to guarantee LF line endings (no CRLF)
-# These variables must remain literal until the initramfs runs.
-# shellcheck disable=SC2016
-printf '#!/bin/busybox sh\n\
-/bin/busybox --install -s /bin\n\
-/bin/busybox --install -s /sbin\n\
-mount -t proc     proc     /proc\n\
-mount -t sysfs    sysfs    /sys\n\
-mount -t devtmpfs devtmpfs /dev\n\
-mdev -s\n\
-echo ""\n\
-echo "  ArxOS initramfs — locating live filesystem..."\n\
-\n\
-# Load required modules\n\
-for mod in scsi_common scsi_mod libata libahci ahci ata_piix sd_mod cdrom sr_mod loop squashfs isofs; do\n\
-    insmod /lib/modules/*/${mod}.ko 2>/dev/null || modprobe "$mod" 2>/dev/null || true\n\
-done\n\
-mdev -s\n\
-sleep 2\n\
-\n\
-# Scan for the ISO medium\n\
-FOUND=0\n\
-for dev in /dev/sr0 /dev/sr1 /dev/sda /dev/sdb /dev/sdc /dev/vda /dev/hda /dev/loop0; do\n\
-    [ -b "$dev" ] || continue\n\
-    mount -r "$dev" /run/media/cdrom 2>/dev/null || continue\n\
-    if [ -f /run/media/cdrom/live/filesystem.squashfs ]; then\n\
-        FOUND=1\n\
-        break\n\
-    fi\n\
-    umount /run/media/cdrom 2>/dev/null\n\
-done\n\
-\n\
-if [ "$FOUND" -ne 1 ]; then\n\
-    echo "FATAL: Cannot find filesystem.squashfs"\n\
-    echo "Available block devices:"\n\
-    ls -la /dev/sr* /dev/sd* /dev/vd* /dev/hd* 2>/dev/null || echo "  (none)"\n\
-    echo "Dropping to emergency shell..."\n\
-    exec /bin/sh\n\
-fi\n\
-\n\
-# Mount squashfs as read-only lower layer\n\
-mkdir -p /lower /upper /work /newroot\n\
-mount -t squashfs -o loop /run/media/cdrom/live/filesystem.squashfs /lower\n\
-\n\
-# Create writable overlay (tmpfs upper + squashfs lower = writable root)\n\
-mount -t tmpfs tmpfs /upper\n\
-mkdir -p /upper/rw /upper/work\n\
-mount -t overlay overlay -o lowerdir=/lower,upperdir=/upper/rw,workdir=/upper/work /newroot\n\
-\n\
-# Bind-mount the CD-ROM media into the new root so squashfs stays accessible\n\
-mkdir -p /newroot/run/media/cdrom\n\
-mount --move /run/media/cdrom /newroot/run/media/cdrom 2>/dev/null || true\n\
-mkdir -p /newroot/lower\n\
-mount --move /lower /newroot/lower 2>/dev/null || true\n\
-\n\
-mount --move /sys  /newroot/sys\n\
-mount --move /proc /newroot/proc\n\
-mount --move /dev  /newroot/dev\n\
-exec switch_root /newroot /sbin/init\n' > "${INITDIR}/init"
-
-chmod +x "${INITDIR}/init"
-
-# Verify no CRLF contamination
-sed -i 's/\r$//' "${INITDIR}/init"
-
-(cd "$INITDIR" && find . -print0 | cpio --null -o --format=newc 2>/dev/null | gzip -9 > "${ISO_STAGE}/boot/initramfs.img")
-info "Initramfs: $(du -sh "${ISO_STAGE}/boot/initramfs.img" | cut -f1)"
-rm -rf "$INITDIR"
-
+info "Building live initramfs with shared storage and ISO discovery setup..."
+bash "${PROJ}/scripts/create_live_initramfs.sh" "$ROOTFS" "$ISO_STAGE"
 # =====================================================================
 info "===== PHASE 3: SQUASHFS + ISO ====="
 # =====================================================================
@@ -992,11 +906,11 @@ set timeout=5
 insmod all_video
 
 menuentry "ArxOS Live (x86_64)" {
-    linux /boot/vmlinuz init=/init net.ifnames=0 quiet
+    linux /boot/vmlinuz init=/init net.ifnames=0 apparmor=1 lsm=landlock,lockdown,yama,integrity,apparmor quiet
     initrd /boot/initramfs.img
 }
 menuentry "ArxOS Live (verbose)" {
-    linux /boot/vmlinuz init=/init net.ifnames=0
+    linux /boot/vmlinuz init=/init net.ifnames=0 apparmor=1 lsm=landlock,lockdown,yama,integrity,apparmor
     initrd /boot/initramfs.img
 }
 EOF
@@ -1010,12 +924,12 @@ TIMEOUT 50
 LABEL arxos
   MENU LABEL ArxOS Live (x86_64)
   KERNEL /boot/vmlinuz
-  APPEND initrd=/boot/initramfs.img init=/init net.ifnames=0 quiet
+  APPEND initrd=/boot/initramfs.img init=/init net.ifnames=0 apparmor=1 lsm=landlock,lockdown,yama,integrity,apparmor quiet
 
 LABEL verbose
   MENU LABEL ArxOS Live (verbose)
   KERNEL /boot/vmlinuz
-  APPEND initrd=/boot/initramfs.img init=/init net.ifnames=0
+  APPEND initrd=/boot/initramfs.img init=/init net.ifnames=0 apparmor=1 lsm=landlock,lockdown,yama,integrity,apparmor
 EOF
 
 # Syslinux binaries
@@ -1030,6 +944,8 @@ cp "${SYSLINUX_DIR}/isohdpfx.bin"  "${ISO_STAGE}/isolinux/" 2>/dev/null || true
 ISOHDPFX="${SYSLINUX_DIR}/isohdpfx.bin"
 [ ! -f "$ISOHDPFX" ] && ISOHDPFX="${ISO_STAGE}/isolinux/isolinux.bin"
 
+bash "${PROJ}/scripts/create_efi_boot_image.sh" "$ROOTFS" "$ISO_STAGE"
+
 # Generate ISO
 info "Generating ISO with xorriso..."
 ISO_OUT="${OUTPUT}/${ISO_NAME}"
@@ -1043,6 +959,8 @@ xorriso -as mkisofs \
     -eltorito-boot isolinux/isolinux.bin \
     -eltorito-catalog isolinux/boot.cat \
     -no-emul-boot -boot-load-size 4 -boot-info-table \
+    -eltorito-alt-boot -e boot/grub/efi.img -no-emul-boot \
+    -isohybrid-gpt-basdat \
     "$ISO_STAGE"
 
 [ ! -f "$ISO_OUT" ] && die "ISO not created!"
@@ -1064,7 +982,7 @@ info "║  ISO:       ${ISO_OUT}"
 info "║  Size:      ${ISO_SIZE}"
 info "║  Checksum:  ${ISO_OUT}.sha256"
 info "║  Built in:  ${ELAPSED} seconds"
-info "║  Login:     arxos / arxos"
+info "║  Credentials (private WSL file): ${CREDENTIALS_FILE}"
 info "╚════════════════════════════════════════════════════════════╝"
 echo ""
 echo "  The ISO is on your Windows filesystem at:"

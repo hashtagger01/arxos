@@ -96,7 +96,8 @@ info "Updating apk cache and installing base packages..."
 chroot "${ROOTFS_DIR}" /bin/sh -c "apk update && apk add --no-cache \
     busybox musl musl-utils alpine-baselayout \
     openrc eudev e2fsprogs util-linux \
-    apparmor apparmor-utils audit \
+    mkinitfs grub grub-efi grub-bios dosfstools mtools rsync kmod \
+    apparmor apparmor-utils apparmor-openrc apparmor-profiles audit \
     iptables iproute2 openssh sudo \
     bash grep sed findutils coreutils less nano \
     python3 py3-gobject3 \
@@ -178,12 +179,10 @@ nameserver 1.1.1.1
 EOF
 
 info "Configuring desktop environment..."
-# Configure LightDM for autologin
+# Configure LightDM for an authenticated greeter.
 mkdir -p "${ROOTFS_DIR}/etc/lightdm"
 cat <<EOF > "${ROOTFS_DIR}/etc/lightdm/lightdm.conf"
 [Seat:*]
-autologin-user=arxos
-autologin-user-timeout=0
 session=xfce
 EOF
 
@@ -222,9 +221,6 @@ info "Configuring users and passwords..."
 chroot "${ROOTFS_DIR}" /bin/sh -c "passwd -l root" || die "Failed to lock root password."
 if ! chroot "${ROOTFS_DIR}" id -u arxos >/dev/null 2>&1; then
     chroot "${ROOTFS_DIR}" /bin/sh -c "adduser -D -s /bin/bash arxos" || die "Failed to create arxos user."
-    echo "arxos:arxos" | chroot "${ROOTFS_DIR}" chpasswd || die "Failed to set arxos password."
-    echo "arxos ALL=(ALL) NOPASSWD: ALL" > "${ROOTFS_DIR}/etc/sudoers.d/arxos"
-    chmod 0440 "${ROOTFS_DIR}/etc/sudoers.d/arxos"
 fi
 
 # Step 5: Install AI layer
@@ -271,13 +267,14 @@ else
     warn "ai/cli_assistant.sh not found — AI CLI will not be available."
 fi
 
-# Step 6: Install security components
-info "Installing security components..."
-mkdir -p "${ROOTFS_DIR}/opt/arxos/security"
-if [ -d "${BASE_DIR}/security" ] && [ "$(ls -A "${BASE_DIR}/security" 2>/dev/null)" ]; then
-    cp -r "${BASE_DIR}/security/"* "${ROOTFS_DIR}/opt/arxos/security/"
-fi
-chmod -R 700 "${ROOTFS_DIR}/opt/arxos/security"
+# Step 6: Compile and enable AppArmor + eBPF security components
+bash "${BASE_DIR}/scripts/install_security.sh" "${ROOTFS_DIR}" "${BASE_DIR}"
+
+# Include the interactive disk installer and a per-build password record.
+bash "${BASE_DIR}/scripts/install_live_installer.sh" "${ROOTFS_DIR}" "${BASE_DIR}"
+mkdir -p "${BASE_DIR}/output"
+bash "${BASE_DIR}/scripts/configure_live_account.sh" \
+    "${ROOTFS_DIR}" "${BASE_DIR}/output/arxos-live-credentials.txt"
 
 # Step 7: Cleanup
 info "Cleaning up..."

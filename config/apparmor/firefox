@@ -8,7 +8,7 @@ abi <abi/3.0>,
 
 include <tunables/global>
 
-profile firefox /usr/lib/firefox/firefox {
+profile firefox /usr/lib/firefox*/firefox* {
   include <abstractions/base>
   include <abstractions/gnome>
   include <abstractions/fonts>
@@ -17,7 +17,7 @@ profile firefox /usr/lib/firefox/firefox {
   include <abstractions/p11-kit>
   include <abstractions/openssl>
   include <abstractions/ssl_certs>
-  include <abstractions/user-download-strict>
+  include <abstractions/user-download>
 
   # --------------------------------------------------------------------------
   # Capability Restrictions
@@ -38,9 +38,8 @@ profile firefox /usr/lib/firefox/firefox {
   # --------------------------------------------------------------------------
   # Firefox Binary and Libraries
   # --------------------------------------------------------------------------
-  /usr/lib/firefox/** ixr,
-  /usr/lib/firefox/firefox ixr,
-  /usr/lib/firefox/firefox-bin ixr,
+  /usr/lib/firefox*/** ixr,
+  /usr/lib/firefox*/firefox* ixr,
 
   # --------------------------------------------------------------------------
   # Configuration and Data

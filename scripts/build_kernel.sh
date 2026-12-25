@@ -3,22 +3,27 @@
 # Script Name: build_kernel.sh
 # Description: Automates the download, verification, configuration, and
 #              compilation of the Linux kernel for ArxOS.
-# Usage:       ./build_kernel.sh
+# Usage:       ./build_kernel.sh [KERNEL_VERSION] [ARCH] [BUILD_DIR]
 # Author:      Abhinav Kumar — ArxOS Build Engineer
 # ==============================================================================
 
 set -euo pipefail
 
 # Configuration variables
-KERNEL_VERSION="6.12.28"
-KERNEL_MAJOR="6.12"
+KERNEL_VERSION="${1:-6.12.28}"
+TARGET_ARCH="${2:-x86_64}"
+KERNEL_MAJOR="${KERNEL_VERSION%.*}"
 BASE_DIR="$(realpath "$(dirname "$0")/..")"
-BUILD_DIR="${BASE_DIR}/build"
+BUILD_DIR="$(realpath -m "${3:-${BASE_DIR}/build}")"
 SRC_DIR="${BUILD_DIR}/sources"
 KERNEL_SRC="${SRC_DIR}/linux-${KERNEL_VERSION}"
 KERNEL_OUT="${BUILD_DIR}/kernel"
 PATCHES_DIR="${BASE_DIR}/patches"
 CONFIG_FILE="${BASE_DIR}/config/kernel.config"
+case "$TARGET_ARCH" in
+    x86_64|amd64) KBUILD_ARCH=x86 ;;
+    *) KBUILD_ARCH="$TARGET_ARCH" ;;
+esac
 
 START_TIME=$(date +%s)
 
@@ -43,14 +48,31 @@ info "Starting ArxOS kernel build process (Kernel version: ${KERNEL_VERSION})"
 
 # Step 1: Check build dependencies
 info "Checking build dependencies..."
-for cmd in gcc make flex bison bc xz openssl gpg nproc wget tar; do
+for cmd in gcc make flex bison bc xz openssl gpg nproc wget tar depmod gawk diff; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
         die "Required command '$cmd' is missing."
     fi
 done
+DIFF_VERSION="$(diff --version 2>/dev/null | head -n 1 || true)"
+case "$DIFF_VERSION" in
+    *GNU*) ;;
+    *) die "GNU diffutils is required; BusyBox diff does not support Linux Kbuild." ;;
+esac
+
+HOST_UAPI_TYPES="/usr/include/asm/types.h"
+if [ ! -r "$HOST_UAPI_TYPES" ]; then
+    HOST_UAPI_TYPES="/usr/include/${TARGET_ARCH}-linux-gnu/asm/types.h"
+fi
+[ -r "$HOST_UAPI_TYPES" ] || die "Missing host Linux UAPI headers (install linux-headers or linux-libc-dev)."
+
+# Alpine's default awk is BusyBox awk, which cannot parse some Kbuild generators.
+HOST_TOOLS_DIR="${BUILD_DIR}/host-tools"
+mkdir -p "$HOST_TOOLS_DIR"
+ln -sfn "$(command -v gawk)" "${HOST_TOOLS_DIR}/awk"
+export PATH="${HOST_TOOLS_DIR}:${PATH}"
 
 # libelf check
-if ! ldconfig -p | grep -q libelf; then
+if ! pkg-config --exists libelf 2>/dev/null && [ ! -r /usr/include/libelf.h ]; then
     warn "libelf not found in ldconfig. Ensure libelf-dev / elfutils-libelf-devel is installed."
 fi
 
@@ -79,21 +101,19 @@ if [ ! -f "${KERNEL_TAR}" ]; then
     xz -d -k "${KERNEL_TARBALL}" || die "Failed to decompress tarball."
 fi
 
-if ! gpg --list-keys "647F28654894E3BD457199BE38DBBDC86092693E" >/dev/null 2>&1; then
-    info "Fetching Linus Torvalds GPG key..."
-    gpg --auto-key-locate wkd --locate-keys torvalds@kernel.org || warn "Could not fetch Torvalds key."
+KERNEL_SIGNER_FINGERPRINT="647F28654894E3BD457199BE38DBBDC86092693E"
+if ! gpg --list-keys "$KERNEL_SIGNER_FINGERPRINT" >/dev/null 2>&1; then
+    info "Fetching Greg Kroah-Hartman's kernel signing key..."
+    gpg --auto-key-locate wkd --locate-keys gregkh@kernel.org || \
+        die "Could not fetch the Linux stable kernel signing key."
 fi
-if ! gpg --list-keys "00411886" >/dev/null 2>&1; then
-    info "Fetching Greg Kroah-Hartman GPG key..."
-    gpg --auto-key-locate wkd --locate-keys gregkh@kernel.org || warn "Could not fetch GregKH key."
-fi
+gpg --list-keys "$KERNEL_SIGNER_FINGERPRINT" >/dev/null 2>&1 || \
+    die "The imported kernel signing key does not match the expected fingerprint."
 
-# Verify signature
-if ! gpg --trust-model tofu --verify "${KERNEL_SIG}" "${KERNEL_TAR}"; then
-    warn "GPG verification failed or returned warnings. Proceeding with caution."
-else
-    info "GPG signature verified successfully."
-fi
+# Fail closed: do not build or install a kernel from an unverified archive.
+gpg --verify "${KERNEL_SIG}" "${KERNEL_TAR}" || \
+    die "Kernel source signature verification failed."
+info "GPG signature verified successfully."
 
 if [ ! -d "${KERNEL_SRC}" ]; then
     info "Extracting kernel source..."
@@ -121,34 +141,43 @@ if [ -f "${CONFIG_FILE}" ]; then
     cp "${CONFIG_FILE}" .config
 else
     warn "Custom config ${CONFIG_FILE} not found. Generating default defconfig..."
-    make defconfig
+    make ARCH="${KBUILD_ARCH}" defconfig
 fi
-make olddefconfig || die "Failed to configure kernel."
+make ARCH="${KBUILD_ARCH}" olddefconfig || die "Failed to configure kernel."
+KERNEL_RELEASE="$(make ARCH="${KBUILD_ARCH}" -s kernelrelease)"
 
 # Step 6: Compile
 info "Compiling kernel..."
 JOBS=$(nproc)
 info "Using ${JOBS} concurrent jobs."
-make -j"${JOBS}" || die "Failed to compile kernel."
+make ARCH="${KBUILD_ARCH}" -j"${JOBS}" || die "Failed to compile kernel."
 info "Compiling modules..."
-make modules -j"${JOBS}" || die "Failed to compile kernel modules."
+make ARCH="${KBUILD_ARCH}" modules -j"${JOBS}" || die "Failed to compile kernel modules."
 
 # Step 7: Install kernel and modules
 info "Installing kernel and modules to ${KERNEL_OUT}..."
 rm -rf "${KERNEL_OUT:?}/"*
-make INSTALL_PATH="${KERNEL_OUT}/boot" install || die "Failed to install kernel."
-make INSTALL_MOD_PATH="${KERNEL_OUT}" modules_install || die "Failed to install modules."
+if [ -f "${KERNEL_SRC}/arch/${KBUILD_ARCH}/boot/bzImage" ]; then
+    mkdir -p "${KERNEL_OUT}/boot"
+    install -m 0644 "${KERNEL_SRC}/arch/${KBUILD_ARCH}/boot/bzImage" \
+        "${KERNEL_OUT}/boot/vmlinuz-${KERNEL_RELEASE}"
+else
+    make ARCH="${KBUILD_ARCH}" INSTALL_PATH="${KERNEL_OUT}/boot" install || \
+        die "Failed to install kernel."
+fi
+make ARCH="${KBUILD_ARCH}" INSTALL_MOD_PATH="${KERNEL_OUT}" modules_install || die "Failed to install modules."
+printf '%s\n' "$KERNEL_RELEASE" > "${KERNEL_OUT}/kernelrelease"
 
 # Step 8: Print summary
 END_TIME=$(date +%s)
 ELAPSED=$((END_TIME - START_TIME))
-KERNEL_SIZE=$(du -sh "${KERNEL_OUT}/boot/vmlinuz-${KERNEL_VERSION}" | cut -f1)
-MODULE_COUNT=$(find "${KERNEL_OUT}/lib/modules/${KERNEL_VERSION}" -type f -name "*.ko" | wc -l)
+KERNEL_SIZE=$(du -sh "${KERNEL_OUT}/boot/vmlinuz-${KERNEL_RELEASE}" | cut -f1)
+MODULE_COUNT=$(find "${KERNEL_OUT}/lib/modules/${KERNEL_RELEASE}" -type f -name "*.ko*" | wc -l)
 
 info "=========================================="
 info "Kernel Build Summary"
 info "=========================================="
-info "Version:      ${KERNEL_VERSION}"
+info "Version:      ${KERNEL_RELEASE} (${TARGET_ARCH})"
 info "Image Size:   ${KERNEL_SIZE}"
 info "Module Count: ${MODULE_COUNT}"
 info "Build Time:   ${ELAPSED} seconds"

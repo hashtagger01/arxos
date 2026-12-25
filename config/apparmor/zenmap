@@ -15,7 +15,7 @@ profile zenmap /usr/bin/zenmap {
   include <abstractions/ibus>
   include <abstractions/nameservice>
   include <abstractions/python>
-  include <abstractions/user-download-strict>
+  include <abstractions/user-download>
 
   # --------------------------------------------------------------------------
   # Capability Restrictions

@@ -64,49 +64,22 @@ mkdir -p "${OUTPUT_DIR}"
 
 info "Copying kernel image..."
 cp "${KERNEL_VMLINUZ}" "${ISO_DIR}/boot/vmlinuz"
-
-# Step 3: Generate initramfs
-info "Generating initramfs..."
-INITRAMFS_BUILD="${BUILD_DIR}/initramfs_build"
-rm -rf "${INITRAMFS_BUILD}"
-mkdir -p "${INITRAMFS_BUILD}/bin" "${INITRAMFS_BUILD}/sbin" "${INITRAMFS_BUILD}/etc" \
-         "${INITRAMFS_BUILD}/proc" "${INITRAMFS_BUILD}/sys" "${INITRAMFS_BUILD}/dev" \
-         "${INITRAMFS_BUILD}/newroot"
-
-if [ -f "${ROOTFS_DIR}/bin/busybox" ]; then
-    cp "${ROOTFS_DIR}/bin/busybox" "${INITRAMFS_BUILD}/bin/"
+KERNEL_RELEASE="$(cat "${KERNEL_OUT}/kernelrelease" 2>/dev/null || basename "${KERNEL_VMLINUZ}" | sed 's/^vmlinuz-//')"
+if [ -d "${KERNEL_OUT}/lib/modules/${KERNEL_RELEASE}" ]; then
+    mkdir -p "${ROOTFS_DIR}/lib/modules"
+    cp -a "${KERNEL_OUT}/lib/modules/${KERNEL_RELEASE}" "${ROOTFS_DIR}/lib/modules/"
+    printf '%s\n' "$KERNEL_RELEASE" > "${ROOTFS_DIR}/etc/arxos-kernel-release"
 else
-    warn "busybox not found in rootfs, initramfs may fail to boot."
+    die "Kernel modules for ${KERNEL_RELEASE} are missing."
 fi
 
-cat <<'EOF' > "${INITRAMFS_BUILD}/init"
-#!/bin/busybox sh
-/bin/busybox --install -s /bin
-mount -t proc proc /proc
-mount -t sysfs sysfs /sys
-mount -t devtmpfs devtmpfs /dev
-
-echo "ArxOS initramfs: waiting for root device..."
-sleep 2
-
-mkdir -p /run/media/cdrom
-mount -t iso9660 /dev/sr0 /run/media/cdrom || echo "Failed to mount /dev/sr0"
-mount -t squashfs -o loop /run/media/cdrom/live/filesystem.squashfs /newroot
-
-mount --move /sys /newroot/sys
-mount --move /proc /newroot/proc
-mount --move /dev /newroot/dev
-
-exec switch_root /newroot /sbin/init
-EOF
-chmod +x "${INITRAMFS_BUILD}/init"
-
-(cd "${INITRAMFS_BUILD}" && find . -print0 | cpio --null -ov --format=newc | gzip -9 > "${ISO_DIR}/boot/initramfs.img") || die "Failed to generate initramfs."
+# Step 3: Generate a live initramfs with storage modules and USB/optical media discovery.
+bash "${BASE_DIR}/scripts/create_live_initramfs.sh" "${ROOTFS_DIR}" "${ISO_DIR}"
 
 # Step 4: Create squashfs from rootfs
 info "Creating squashfs from rootfs..."
 SQUASHFS_FILE="${ISO_DIR}/live/filesystem.squashfs"
-mksquashfs "${ROOTFS_DIR}" "${SQUASHFS_FILE}" -comp xz -Xbcj x86 -e boot -noappend || die "Failed to create squashfs."
+mksquashfs "${ROOTFS_DIR}" "${SQUASHFS_FILE}" -comp xz -Xbcj x86 -e boot tmp/arxos-live-initramfs -noappend || die "Failed to create squashfs."
 
 # Step 5: Set up GRUB config
 info "Setting up GRUB configuration..."
@@ -115,12 +88,12 @@ set default=0
 set timeout=5
 
 menuentry "ArxOS Live (x86_64)" {
-    linux /boot/vmlinuz boot=live quiet splash
+    linux /boot/vmlinuz boot=live apparmor=1 lsm=landlock,lockdown,yama,integrity,apparmor quiet splash
     initrd /boot/initramfs.img
 }
 
 menuentry "ArxOS Recovery" {
-    linux /boot/vmlinuz boot=live single
+    linux /boot/vmlinuz boot=live single apparmor=1 lsm=landlock,lockdown,yama,integrity,apparmor
     initrd /boot/initramfs.img
 }
 
@@ -140,12 +113,12 @@ DEFAULT arxos
 LABEL arxos
   MENU LABEL ArxOS Live (x86_64)
   KERNEL /boot/vmlinuz
-  APPEND initrd=/boot/initramfs.img boot=live quiet splash
+  APPEND initrd=/boot/initramfs.img boot=live apparmor=1 lsm=landlock,lockdown,yama,integrity,apparmor quiet splash
 
 LABEL recovery
   MENU LABEL ArxOS Recovery
   KERNEL /boot/vmlinuz
-  APPEND initrd=/boot/initramfs.img boot=live single
+  APPEND initrd=/boot/initramfs.img boot=live single apparmor=1 lsm=landlock,lockdown,yama,integrity,apparmor
 EOF
 
 SYSLINUX_LIB="/usr/lib/syslinux/modules/bios"
@@ -171,9 +144,7 @@ if [ ! -f "${ISOHDPFX}" ]; then
     touch "${ISOHDPFX}"
 fi
 
-# We'll touch a dummy efi.img if we haven't generated a real EFI image to satisfy xorriso requirements
-mkdir -p "${ISO_DIR}/boot/grub/efi"
-touch "${ISO_DIR}/boot/grub/efi.img"
+bash "${BASE_DIR}/scripts/create_efi_boot_image.sh" "${ROOTFS_DIR}" "${ISO_DIR}"
 
 # Step 7: Generate hybrid ISO with xorriso
 info "Generating hybrid ISO with xorriso..."
@@ -189,7 +160,6 @@ xorriso -as mkisofs -iso-level 3 \
     -eltorito-alt-boot \
     -e boot/grub/efi.img \
     -no-emul-boot -isohybrid-gpt-basdat \
-    -append_partition 2 0xef "${ISO_DIR}/boot/grub/efi.img" \
     "${ISO_DIR}" || warn "xorriso encountered issues, ensure syslinux binaries exist."
 
 # Step 8: Generate SHA256 checksum file

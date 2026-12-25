@@ -1,0 +1,33 @@
+#!/sbin/openrc-run
+
+description="ArxOS eBPF syscall monitor"
+command="/usr/local/sbin/arxos-ebpf-monitor"
+command_args="/opt/arxos/security/ebpf_monitor.bpf.o"
+command_background="yes"
+pidfile="/run/arxos/ebpf-monitor.pid"
+output_log="/var/log/arxos/ebpf-monitor.log"
+error_log="/var/log/arxos/ebpf-monitor.log"
+
+depend() {
+    need localmount
+    after apparmor sysctl
+}
+
+start_pre() {
+    checkpath --directory --mode 0755 /run/arxos /var/log/arxos
+    [ -r /opt/arxos/security/ebpf_monitor.bpf.o ] || {
+        eerror "The compiled eBPF object is missing"
+        return 1
+    }
+
+    [ -d /sys/kernel/tracing ] || {
+        eerror "The tracefs mountpoint is missing from sysfs"
+        return 1
+    }
+    if ! grep -q ' /sys/kernel/tracing ' /proc/mounts; then
+        mount -t tracefs tracefs /sys/kernel/tracing || {
+            eerror "Unable to mount tracefs for eBPF tracepoint discovery"
+            return 1
+        }
+    fi
+}

@@ -42,7 +42,7 @@ if [ "$(id -u)" -ne 0 ]; then
     die "This script must be run as root (try: sudo $0)"
 fi
 
-for cmd in wget mksquashfs xorriso cpio gzip chroot; do
+for cmd in wget mksquashfs xorriso cpio gzip xz chroot; do
     command -v "$cmd" >/dev/null 2>&1 || die "Missing required tool: $cmd"
 done
 
@@ -101,9 +101,10 @@ chroot "${ROOTFS_DIR}" /bin/sh -c "
         linux-lts linux-firmware-none \
         alpine-baselayout busybox musl musl-utils \
         openrc eudev e2fsprogs util-linux \
+        grub grub-efi grub-bios dosfstools mtools rsync kmod \
         iptables iproute2 openssh sudo \
         bash grep sed findutils coreutils less nano \
-        apparmor apparmor-utils \
+        apparmor apparmor-utils apparmor-openrc apparmor-profiles \
         python3 py3-gobject3 \
         firefox nmap zenmap \
         dnsmasq dhclient wpa_supplicant wireless-tools dhcpcd \
@@ -181,10 +182,6 @@ fi
 chroot "${ROOTFS_DIR}" /bin/sh -c "passwd -l root"
 if ! chroot "${ROOTFS_DIR}" id -u arxos >/dev/null 2>&1; then
     chroot "${ROOTFS_DIR}" /bin/sh -c "adduser -D -s /bin/bash arxos"
-    echo "arxos:arxos" | chroot "${ROOTFS_DIR}" chpasswd
-    echo "arxos ALL=(ALL) NOPASSWD: ALL" > "${ROOTFS_DIR}/etc/sudoers.d/arxos"
-    chmod 0440 "${ROOTFS_DIR}/etc/sudoers.d/arxos"
-    info "Created user 'arxos' (password: arxos)."
 fi
 
 # OpenRC default services
@@ -204,10 +201,6 @@ chroot "${ROOTFS_DIR}" /bin/sh -c "
     rc-update add sshd default   2>/dev/null || true
     rc-update add local default  2>/dev/null || true
 "
-
-# Auto-login on tty1 for live environment
-mkdir -p "${ROOTFS_DIR}/etc/inittab.d"
-sed -i 's|^tty1::.*|tty1::respawn:/bin/login -f arxos|' "${ROOTFS_DIR}/etc/inittab" 2>/dev/null || true
 
 # Networking (DHCP on eth0)
 mkdir -p "${ROOTFS_DIR}/etc/network"
@@ -240,12 +233,11 @@ if [ -f "${BASE_DIR}/scripts/setup_wifi.sh" ]; then
     chmod +x "${ROOTFS_DIR}/usr/local/bin/setup-wifi"
 fi
 
-# --- Install security components ---
-info "Installing security monitor..."
-mkdir -p "${ROOTFS_DIR}/opt/arxos/security"
-if [ -f "${BASE_DIR}/security/ebpf_monitor.c" ]; then
-    cp "${BASE_DIR}/security/ebpf_monitor.c" "${ROOTFS_DIR}/opt/arxos/security/"
-fi
+# --- Install and enable AppArmor + eBPF ---
+bash "${BASE_DIR}/scripts/install_security.sh" "${ROOTFS_DIR}" "${BASE_DIR}"
+bash "${BASE_DIR}/scripts/install_live_installer.sh" "${ROOTFS_DIR}" "${BASE_DIR}"
+bash "${BASE_DIR}/scripts/configure_live_account.sh" \
+    "${ROOTFS_DIR}" "${OUTPUT_DIR}/arxos-live-credentials.txt"
 
 # MOTD
 cat <<'EOF' > "${ROOTFS_DIR}/etc/motd"
@@ -257,7 +249,6 @@ cat <<'EOF' > "${ROOTFS_DIR}/etc/motd"
 /_/   \_\_|   /_/\_\\___/|____/
 
   ArxOS v0.1.0 — Hardened Linux Distribution
-  Login: arxos / arxos
   Type 'ai --help' for AI assistant.
 
 EOF
@@ -287,7 +278,6 @@ mkdir -p "${ISO_DIR}/boot/grub" "${ISO_DIR}/isolinux" "${ISO_DIR}/live"
 
 # Locate kernel + initramfs from Alpine's linux-lts package
 VMLINUZ=$(find "${ROOTFS_DIR}/boot" -maxdepth 1 -name "vmlinuz-*" | head -n 1)
-INITRAMFS=$(find "${ROOTFS_DIR}/boot" -maxdepth 1 -name "initramfs-*" | head -n 1)
 
 if [ -z "${VMLINUZ}" ] || [ ! -f "${VMLINUZ}" ]; then
     die "Kernel vmlinuz not found in rootfs /boot/. Listing: $(ls "${ROOTFS_DIR}/boot/")"
@@ -296,60 +286,7 @@ fi
 info "Kernel:    $(basename "${VMLINUZ}")"
 cp "${VMLINUZ}" "${ISO_DIR}/boot/vmlinuz"
 
-if [ -n "${INITRAMFS}" ] && [ -f "${INITRAMFS}" ]; then
-    info "Initramfs: $(basename "${INITRAMFS}")"
-    cp "${INITRAMFS}" "${ISO_DIR}/boot/initramfs.img"
-else
-    # Generate a minimal initramfs
-    info "Generating minimal initramfs..."
-    INITRAMFS_BUILD="${BUILD_DIR}/initramfs_build"
-    rm -rf "${INITRAMFS_BUILD}"
-    mkdir -p "${INITRAMFS_BUILD}"/{bin,sbin,etc,proc,sys,dev,newroot,run/media/cdrom,lib/modules}
-
-    cp "${ROOTFS_DIR}/bin/busybox" "${INITRAMFS_BUILD}/bin/" 2>/dev/null || true
-
-    cat <<'INITEOF' > "${INITRAMFS_BUILD}/init"
-#!/bin/busybox sh
-/bin/busybox --install -s /bin
-/bin/busybox --install -s /sbin
-
-mount -t proc     proc     /proc
-mount -t sysfs    sysfs    /sys
-mount -t devtmpfs devtmpfs /dev
-
-echo ""
-echo "ArxOS initramfs: locating live filesystem..."
-sleep 1
-
-# Try common block devices for the ISO
-for dev in /dev/sr0 /dev/sda /dev/sdb /dev/vda /dev/loop0; do
-    [ -b "$dev" ] || continue
-    mount "$dev" /run/media/cdrom 2>/dev/null || continue
-    if [ -f /run/media/cdrom/live/filesystem.squashfs ]; then
-        echo "Found live filesystem on $dev"
-        break
-    fi
-    umount /run/media/cdrom 2>/dev/null
-done
-
-if [ ! -f /run/media/cdrom/live/filesystem.squashfs ]; then
-    echo "FATAL: Cannot find filesystem.squashfs"
-    exec /bin/sh
-fi
-
-mount -t squashfs -o loop /run/media/cdrom/live/filesystem.squashfs /newroot
-
-mount --move /sys  /newroot/sys
-mount --move /proc /newroot/proc
-mount --move /dev  /newroot/dev
-
-exec switch_root /newroot /sbin/init
-INITEOF
-    chmod +x "${INITRAMFS_BUILD}/init"
-
-    (cd "${INITRAMFS_BUILD}" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | gzip -9 > "${ISO_DIR}/boot/initramfs.img")
-    info "Custom initramfs generated."
-fi
+bash "${BASE_DIR}/scripts/create_live_initramfs.sh" "${ROOTFS_DIR}" "${ISO_DIR}"
 
 # ==============================================================================
 # PHASE 3: Create SquashFS + ISO
@@ -372,12 +309,12 @@ insmod all_video
 insmod gzio
 
 menuentry "ArxOS Live (x86_64)" {
-    linux /boot/vmlinuz quiet
+    linux /boot/vmlinuz apparmor=1 lsm=landlock,lockdown,yama,integrity,apparmor quiet
     initrd /boot/initramfs.img
 }
 
 menuentry "ArxOS Live (verbose boot)" {
-    linux /boot/vmlinuz
+    linux /boot/vmlinuz apparmor=1 lsm=landlock,lockdown,yama,integrity,apparmor
     initrd /boot/initramfs.img
 }
 EOF
@@ -391,12 +328,12 @@ TIMEOUT 50
 LABEL arxos
   MENU LABEL ArxOS Live (x86_64)
   KERNEL /boot/vmlinuz
-  APPEND initrd=/boot/initramfs.img quiet
+  APPEND initrd=/boot/initramfs.img apparmor=1 lsm=landlock,lockdown,yama,integrity,apparmor quiet
 
 LABEL verbose
   MENU LABEL ArxOS Live (verbose)
   KERNEL /boot/vmlinuz
-  APPEND initrd=/boot/initramfs.img
+  APPEND initrd=/boot/initramfs.img apparmor=1 lsm=landlock,lockdown,yama,integrity,apparmor
 EOF
 
 # Copy ISOLINUX binaries from host
@@ -425,11 +362,8 @@ fi
 
 [ -n "${LDLINUX_C32}" ] && cp "${LDLINUX_C32}" "${ISO_DIR}/isolinux/" || true
 
-# EFI image placeholder
-mkdir -p "${ISO_DIR}/boot/grub/efi"
-touch "${ISO_DIR}/boot/grub/efi.img"
-
 [ -z "${ISOHDPFX}" ] && ISOHDPFX="${ISO_DIR}/isolinux/isolinux.bin"
+bash "${BASE_DIR}/scripts/create_efi_boot_image.sh" "${ROOTFS_DIR}" "${ISO_DIR}"
 
 # Generate hybrid ISO
 info "Running xorriso..."
@@ -443,6 +377,8 @@ xorriso -as mkisofs -iso-level 3 \
     -eltorito-boot isolinux/isolinux.bin \
     -eltorito-catalog isolinux/boot.cat \
     -no-emul-boot -boot-load-size 4 -boot-info-table \
+    -eltorito-alt-boot -e boot/grub/efi.img -no-emul-boot \
+    -isohybrid-gpt-basdat \
     "${ISO_DIR}" 2>&1 || warn "xorriso reported issues (see above)."
 
 if [ ! -f "${ISO_PATH}" ]; then
@@ -467,7 +403,7 @@ info "║  ISO:      ${ISO_PATH}"
 info "║  Size:     ${ISO_SIZE}"
 info "║  Checksum: ${ISO_PATH}.sha256"
 info "║  Time:     ${ELAPSED} seconds"
-info "║  Login:    arxos / arxos"
+info "║  Credentials: ${OUTPUT_DIR}/arxos-live-credentials.txt"
 info "╚════════════════════════════════════════════╝"
 echo ""
 exit 0
