@@ -157,8 +157,8 @@ class AboutArxOS(Gtk.Window):
         desc = Gtk.Label()
         desc.set_markup(
             "ArxOS is a lightweight, purpose-built Linux distribution designed for "
-            "minimal attack surface, ultra-low latency, and seamless integration "
-            "with local AI models.\n\n"
+            "minimal attack surface, low latency, and local integration "
+            "with offline AI models.\n\n"
             "Built on the Alpine Linux foundation, ArxOS strips away unnecessary "
             "background services, telemetry, and bloated components to deliver a "
             "pure, high-performance computing environment.\n\n"
@@ -203,8 +203,8 @@ class AboutArxOS(Gtk.Window):
 
         creator = Gtk.Label()
         creator.set_markup(
-            '    <b>Abhinav Kumar</b> — Principal Systems Engineer\n'
-            '    Creator, Lead Developer, and Systems Architect\n'
+            '    <b>Abhinav Kumar</b> — Cybersecurity &amp; Systems Developer\n'
+            '    Creator and Lead Developer\n'
             '    <a href="https://github.com/hashtagger01">github.com/hashtagger01</a>'
         )
         creator.set_halign(Gtk.Align.START)

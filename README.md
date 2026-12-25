@@ -1,17 +1,17 @@
 # ArxOS
 **A Zero-Bloat, AI-Integrated Custom Linux Distribution**
 
-> **Built by Abhinav Kumar** — Principal Systems Engineer  
-> 📖 **Full Guide:** Read [`GUIDE.md`](GUIDE.md) for the complete deep-dive into ArxOS architecture, advantages, uniqueness, honest disadvantages/limitations, build pipelines, and usage instructions.
+> **Built by Abhinav Kumar**  
+> **Full Guide:** Read [`GUIDE.md`](GUIDE.md) for the complete deep-dive into ArxOS architecture, trade-offs, build pipelines, and usage instructions.
 
-ArxOS is a lightweight, purpose-built Linux distribution designed for minimal attack surface, ultra-low latency, and seamless integration with local AI models. Based on the Alpine Linux foundation, ArxOS strips away unnecessary background services, telemetry, and bloated components to deliver a pure, high-performance computing environment.
+ArxOS is a lightweight, purpose-built Linux distribution designed for minimal attack surface, low latency, and offline integration with local AI models. Based on the Alpine Linux foundation, ArxOS strips away unnecessary background services and telemetry to provide a compact, auditable computing environment.
 
 ## Overview
 
-ArxOS is engineered with the following core principles:
-- **Zero-Bloat Architecture:** Boots with minimal required services, resulting in unprecedented boot speeds and resource conservation.
+ArxOS is built around three core design goals:
+- **Zero-Bloat Architecture:** Boots with minimal required services, keeping boot times fast and memory overhead low.
 - **Reduced Attack Surface:** Hardened by default using AppArmor, Kernel Self-Protection Project (KSPP) configurations, and eBPF-based syscall monitoring.
-- **Low-Latency AI Runtime:** Features a built-in local LLM runtime (powered by `llama.cpp`/`ollama`), directly accessible over a Unix domain socket for secure, offline AI inference.
+- **Offline AI Runtime:** Includes a local LLM runtime (`llama.cpp`/`ollama`) bound exclusively to a Unix domain socket rather than an exposed network port.
 
 ## Architecture
 
@@ -75,6 +75,15 @@ custom-linux-distribution/
 │   ├── create_iso.sh
 │   ├── quick_iso.sh
 │   ├── wsl_build.sh
+│   ├── install_security.sh
+│   ├── arxos-install.sh
+│   ├── build_llama_server.sh
+│   ├── create_efi_boot_image.sh
+│   ├── create_live_initramfs.sh
+│   ├── configure_live_account.sh
+│   ├── install_live_installer.sh
+│   ├── init.d/
+│   │   └── arxos-ebpf-monitor
 │   ├── setup_wifi.sh
 │   └── generate_wallpapers.py
 ├── security/
@@ -92,12 +101,12 @@ custom-linux-distribution/
 
 To build ArxOS from source, the build host must have the following dependencies installed:
 
-- **Compiler & Build Tools:** `gcc`, `make`, `binutils`, `flex`, `bison`, `bc`
-- **Kernel Build:** `libelf-dev` (or `elfutils-libelf-devel`), `openssl`, `libssl-dev`
-- **ISO & Filesystem Utilities:** `xorriso`, `squashfs-tools` (provides `mksquashfs`), `dosfstools`, `mtools`, `cpio`
+- **Compiler & Build Tools:** `gcc`, `g++`, `make`, `binutils`, `flex`, `bison`, `bc`, `gawk`, `diffutils`, `perl`, `patch`
+- **Kernel Build:** `libelf-dev` (or `elfutils-libelf-devel`), `linux-libc-dev` (or Alpine `linux-headers`), `openssl`, `libssl-dev`
+- **ISO & Filesystem Utilities:** `xorriso`, `squashfs-tools` (provides `mksquashfs`), `dosfstools`, `mtools`, `cpio`, `kmod`
 - **Bootloader Components:** `syslinux`, `grub` (for hybrid EFI/BIOS boot)
 - **Scripting & Automation:** `python3`, `bash`
-- **Other Utilities:** `curl`, `wget`, `tar`, `gzip`, `xz-utils`, `gpg`
+- **Other Utilities:** `curl`, `wget`, `tar`, `gzip`, `xz-utils`, `gpg`, `python3`
 
 On an Alpine or Ubuntu build host, these can typically be installed via the system package manager.
 
@@ -175,7 +184,7 @@ firefox
 ArxOS incorporates several security enhancements to protect against modern threats:
 - **AppArmor MAC:** Mandatory Access Control profiles strictly define what resources applications can access.
 - **KSPP Configuration:** The Linux kernel is compiled with hardening options recommended by the Kernel Self-Protection Project, mitigating various classes of kernel vulnerabilities.
-- **eBPF Syscall Monitoring:** Continuous, low-overhead monitoring of system calls to detect and log anomalous behavior in real-time.
+- **eBPF Syscall Monitoring:** The build compiles a monitor into each Alpine rootfs and enables its OpenRC service to log `execve`, `connect`, and sensitive-file `openat` events at boot.
 - **musl libc:** Utilizes the lightweight and secure musl C library, avoiding complexities found in glibc.
 
 ## AI Integration Overview
@@ -210,7 +219,7 @@ ArxOS includes essential networking and security tools while maintaining a light
 
 - **Advantages:** 100% offline local AI inference via Unix domain socket, Alpine/musl/OpenRC minimalism, writable OverlayFS live environment, KSPP/sysctl/AppArmor/eBPF hardening artifacts, and reproducible WSL2/Docker/Linux builds.
 - **Uniqueness:** Treats local LLM inference as an OpenRC-managed OS service (`arxos-llm` + `arxos-ai`) integrated with both CLI (`ai`) and GTK3 GUI (`arxos-ai-gui`), paired with a built-in **About ArxOS** provenance/timeline viewer (`about-arxos`).
-- **Known Limitations:** Live sessions run ephemerally in RAM (no persistent disk installer yet), VirtualBox requires USB passthrough or bare-metal hardware for raw Wi-Fi scanning, `wsl_build.sh` uses prebuilt `linux-lts` rather than compiling `kernel.config`, and AppArmor boot flags / prebuilt `ebpf_monitor` daemon still need to be wired into the WSL live ISO boot config.
+- **Known Limitations:** Live sessions remain ephemeral in RAM; use **Install ArxOS** or `sudo /usr/local/sbin/arxos-install` for a persistent disk installation. The installer erases the selected whole disk after typed confirmation. VirtualBox needs USB passthrough or bare-metal hardware for raw Wi-Fi scanning. `quick_iso.sh` still uses Alpine's prebuilt `linux-lts`; the WSL full build and `make all` compile `config/kernel.config`. AppArmor and eBPF still depend on the selected kernel providing their required support.
 
 See [`GUIDE.md`](GUIDE.md) for the complete architectural breakdown and honest engineering analysis.
 
@@ -224,8 +233,9 @@ We welcome contributions to ArxOS. Please review the following guidelines before
 
 ## Author
 
-**Abhinav Kumar** — Creator & Principal Systems Engineer
+**Abhinav Kumar** — B.Tech CSE (Cybersecurity), Quantum University
 - GitHub: [github.com/hashtagger01](https://github.com/hashtagger01)
+- Portfolio: [abhinav-cyber-portfolio.vercel.app](https://abhinav-cyber-portfolio.vercel.app)
 
 ## License
 

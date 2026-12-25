@@ -39,7 +39,7 @@ This guide documents the complete system architecture, strengths and unique desi
 ArxOS stands on top of **Alpine Linux 3.21** in the same architectural relationship that Ubuntu has to Debian or Linux Mint has to Ubuntu:
 
 - **Upstream Foundation (Alpine Linux):** Provides `apk` package management, `musl libc`, `BusyBox`, `OpenRC`, and (in quick/WSL builds) the `linux-lts` 6.12 kernel.
-- **ArxOS Layer:** Adds custom kernel hardening configurations (`config/kernel.config`), runtime `sysctl` lockdown (`config/sysctl-hardening.conf`), AppArmor MAC profiles (`config/apparmor/*`), an eBPF CO-RE syscall monitor (`security/ebpf_monitor.c`), an integrated local AI stack (`ai/`), an XFCE desktop tuned with themes, generated wallpapers, Firefox ESR, Polkit networking rules, and an in-OS **About ArxOS** application (`ai/about_arxos.py`).
+- **ArxOS Layer:** Adds custom kernel hardening configurations (`config/kernel.config`), runtime `sysctl` lockdown (`config/sysctl-hardening.conf`), boot-loaded AppArmor MAC profiles (`config/apparmor/*`), a compiled eBPF syscall monitor (`security/ebpf_monitor.c`), an integrated local AI stack (`ai/`), an XFCE desktop tuned with themes, generated wallpapers, Firefox ESR, Polkit networking rules, and an in-OS **About ArxOS** application (`ai/about_arxos.py`).
 
 Every login banner (`/etc/motd`, `/etc/issue`), OS identity file (`/etc/os-release`, `/etc/lsb-release`), and system credits dialog identifies the distribution as **ArxOS v0.1.0 — Built by Abhinav Kumar**.
 
@@ -66,7 +66,7 @@ Every login banner (`/etc/motd`, `/etc/issue`), OS identity file (`/etc/os-relea
 |  |  -> `arxos-llm` OpenRC service (`llama-server` + Qwen2.5 0.5B GGUF)    |  |
 |  +------------------------------------------------------------------------+  |
 |  |  Core Daemons: OpenRC | udev | dbus | elogind | Polkit | NetworkManager|  |
-|  |                LightDM (autologin) | PulseAudio | arxos-live-state      |  |
+|  |          LightDM (password greeter) | PulseAudio | arxos-live-state      |  |
 |  +------------------------------------------------------------------------+  |
 |  |  C Standard Library & Tools: musl libc + BusyBox + Coreutils/Bash      |  |
 |  +------------------------------------------------------------------------+  |
@@ -83,15 +83,15 @@ Every login banner (`/etc/motd`, `/etc/issue`), OS identity file (`/etc/os-relea
 |  +------------------------------------------------------------------------+  |
 +------------------------------------------------------------------------------+
 |                            BOOT & INITRAMFS LAYER                            |
-|     ISOLINUX 6.04 (BIOS) / GRUB -> vmlinuz + initramfs.img (BusyBox + musl)  |
+|   ISOLINUX 6.04 (BIOS) / GRUB (UEFI) -> vmlinuz + initramfs.img           |
 +------------------------------------------------------------------------------+
 ```
 
 ```mermaid
 flowchart TD
     Boot["ISOLINUX / GRUB Bootloader"] --> Kernel["Linux 6.12 Kernel + initramfs.img"]
-    Kernel --> Modules["Load Storage & FS Modules<br/>(ata_piix, ahci, sr_mod, loop, squashfs, isofs)"]
-    Modules --> Scan["Scan Block Devices (/dev/sr0, /dev/sda, ...)"]
+    Kernel --> Drivers["Initialize built-in Storage & FS Drivers<br/>(USB storage, AHCI, ISO9660, loop, SquashFS, OverlayFS)"]
+    Drivers --> Scan["Scan Block Devices (/dev/sr0, /dev/sda, ...)"]
     Scan --> Lower["Mount filesystem.squashfs -> /lower (RO)"]
     Lower --> Overlay["Mount tmpfs -> /upper<br/>OverlayFS -> /newroot (RW)"]
     Overlay --> SwitchRoot["exec switch_root /newroot /sbin/init"]
@@ -109,8 +109,8 @@ flowchart TD
 
 ArxOS ships as a bootable live ISO (`arxos-0.1.0-x86_64.iso`):
 
-1. **Bootloader:** BIOS systems boot through **ISOLINUX** (`isolinux/isolinux.cfg` with `isolinux.bin` and `isohdpfx.bin`), passing `init=/init net.ifnames=0` to `/boot/vmlinuz` and loading `/boot/initramfs.img`.
-2. **Custom Initramfs (`wsl_build.sh`):** Because Alpine's `busybox` binary is dynamically linked against `musl`, the initramfs explicitly bundles `/bin/busybox`, `/lib/ld-musl-*.so.1`, `/lib/libc.musl-x86_64.so.1`, and decompressed `.ko` kernel modules (`ata_piix`, `ahci`, `libahci`, `libata`, `scsi_common`, `scsi_mod`, `sd_mod`, `sr_mod`, `cdrom`, `loop`, `squashfs`, `isofs`, `overlay`) with `depmod` metadata.
+1. **Bootloader:** BIOS systems boot through **ISOLINUX** (`isolinux/isolinux.cfg`); UEFI systems boot a standalone GRUB EFI image from the hybrid ISO. Both load `/boot/vmlinuz` and `/boot/initramfs.img`.
+2. **Custom Initramfs (`wsl_build.sh`):** Because Alpine's `busybox` binary is dynamically linked against `musl`, the initramfs bundles `/bin/busybox` and `/lib/ld-musl-*.so.1`. The custom kernel builds USB storage, AHCI/SCSI, ISO9660, loop, SquashFS, and OverlayFS support in so the initramfs can locate the live medium from optical or USB boot.
 3. **Media Discovery & OverlayFS Root:** The `/init` script (generated strictly with LF line endings via `printf` + `sed -i 's/\r$//'`) mounts `/proc`, `/sys`, and `/dev`, loads storage modules, runs `mdev -s`, scans `/dev/sr0`, `/dev/sr1`, `/dev/sda`–`/dev/sdc`, `/dev/vda`, `/dev/hda`, and `/dev/loop0` for `/live/filesystem.squashfs`, mounts the XZ-compressed SquashFS image read-only at `/lower`, mounts a writable `tmpfs` at `/upper`, merges them via **OverlayFS** at `/newroot`, moves `/run/media/cdrom`, `/lower`, `/sys`, `/proc`, and `/dev` into `/newroot`, and hands execution off via `exec switch_root /newroot /sbin/init`.
 
 > **Why OverlayFS matters:** Raw SquashFS is immutable (`mount /: cannot remount /dev/loop0 read-write`). Merging SquashFS + `tmpfs` via OverlayFS makes the entire root filesystem writable at runtime for OpenRC, X11, Firefox, and user files while leaving the compressed ISO untouched.
@@ -140,9 +140,11 @@ ArxOS maintains two complementary hardening specifications:
 
 - **AppArmor Profiles (`config/apparmor/` -> `/etc/apparmor.d/`):**
   - `profile-default` (`arxos-daemon-default`): Baseline daemon policy denying `sys_admin`, `sys_rawio`, `sys_module`, `sys_ptrace`, `net_raw`, raw/packet sockets, `mount`/`umount`/`pivot_root`/`ptrace`, and `/proc/kcore`, `/proc/kallsyms`, `/sys/firmware/**`, while permitting read access to `/etc`, `/usr/lib`, `/usr/share` and read-write access to `/var/log/arxos/**` and `/run/arxos/**`.
-  - `firefox`: Confines `/usr/lib/firefox/firefox` to standard TCP/UDP browsing, user home profile/download directories, and Wayland/X11/DRI/PulseAudio sockets while blocking kernel memory and admin capabilities.
+  - `firefox`: Confines Alpine's Firefox and Firefox ESR executable paths to standard TCP/UDP browsing, user home profile/download directories, and Wayland/X11/DRI/PulseAudio sockets while blocking kernel memory and admin capabilities.
   - `nmap` & `zenmap`: Confines `/usr/bin/nmap` and `/usr/bin/zenmap` with raw/packet network access for scanning while denying mounting, kernel memory, and system administration capabilities.
-- **eBPF CO-RE Syscall Monitor (`security/ebpf_monitor.c` -> `/opt/arxos/security/ebpf_monitor.c`):**
+- **eBPF Syscall Monitor (`security/ebpf_monitor.c` -> `/opt/arxos/security/`):**
+  - `scripts/install_security.sh` compiles a BPF object and libbpf userspace loader inside the target Alpine rootfs, then removes temporary compiler packages.
+  - The `arxos-ebpf-monitor` OpenRC service loads the object at boot and writes `execve`, `connect`, and sensitive-file `openat` events to `/var/log/arxos/ebpf-monitor.log`.
   - Single-source dual-target C file containing both kernel-side BPF tracepoints and a `libbpf` userspace ring-buffer consumer (`-DUSERSPACE_LOADER`).
   - Hooks `tracepoint/syscalls/sys_enter_execve` (process execution), `tracepoint/syscalls/sys_enter_connect` (outbound connections), and `tracepoint/syscalls/sys_enter_openat` (filtered specifically to alert on access to `/etc/shadow`, `/etc/passwd`, and `/proc/kcore`) via a 256 KB `BPF_MAP_TYPE_RINGBUF`.
 - **Automated Post-Boot Security Audit (`tests/security_audit.sh`):**
@@ -156,7 +158,7 @@ ArxOS maintains two complementary hardening specifications:
 ArxOS uses **OpenRC** rather than `systemd`:
 - **`sysinit` runlevel:** `devfs`, `dmesg`, `udev`, `udev-trigger`, `udev-settle` (replaces `mdev` once switched into the full rootfs in `wsl_build.sh`).
 - **`boot` runlevel:** `modules`, `sysctl`, `hostname`, `bootmisc`, plus **`arxos-live-state`** (`/etc/init.d/arxos-live-state`).
-  - `arxos-live-state` mounts isolated `tmpfs` filesystems on `/tmp` (`nosuid,nodev,mode=1777,size=256m`), `/home` (`512m`), `/var/log` (`64m`), `/var/lib/NetworkManager` (`16m`), and `/etc/NetworkManager/system-connections` (`4m,mode=0700`), copies the default wired NetworkManager profile and `/etc/skel` into `/home/arxos`, replays `udevadm trigger` + `udevadm settle`, ensures `/run/machine-id` via `dbus-uuidgen`, and sets device permissions.
+  - In the live session, `arxos-live-state` mounts isolated `tmpfs` filesystems on `/tmp`, `/home`, `/var/log`, NetworkManager runtime state, and network connection profiles. The installer sets persistent-install mode so `/home`, `/var/log`, and saved connection profiles remain on disk; `/tmp`, `/run`, and transient NetworkManager state stay in RAM. The service initializes `/home/arxos` from `/etc/skel`, replays udev, creates a stable machine ID for installed systems, and sets device permissions.
 - **`default` runlevel:** `dbus`, `elogind`, `networkmanager`, `lightdm`, `local`, **`arxos-llm`**, and **`arxos-ai`**.
 
 ---
@@ -184,7 +186,7 @@ ArxOS treats local AI inference as a first-class system service isolated from ex
 
 ### Desktop Environment, Themes, Wallpapers & Networking
 
-- **Display & Desktop:** LightDM with `lightdm-gtk-greeter` configured for `arxos` autologin into **XFCE 4.18** (`xorg-server`, `xf86-video-vmware`, `mesa-dri-gallium`, `mesa-gl`), PulseAudio + `pavucontrol`, and `guvcview` camera viewer.
+- **Display & Desktop:** LightDM with `lightdm-gtk-greeter` configured for an authenticated `arxos` login into **XFCE 4.18** (`xorg-server`, `xf86-video-vmware`, `mesa-dri-gallium`, `mesa-gl`), PulseAudio + `pavucontrol`, and `guvcview` camera viewer.
 - **GTK & Icon Themes:** Bundles `greybird-themes` (`Greybird-dark` set as default GTK and Xfwm4 window manager theme), `numix-themes`, `adw-gtk3`, `adwaita-icon-theme`, `numix-icon-theme`, and `hicolor-icon-theme`.
 - **Custom Wallpapers:** 6 procedural 1920×1080 dark wallpapers generated by `scripts/generate_wallpapers.py` into `assets/wallpapers/` and installed to `/usr/share/backgrounds/arxos/`:
   - `arxos-midnight.png` (default — geometric hexagonal grid)
@@ -210,11 +212,11 @@ The repository provides three ways to produce an ArxOS ISO:
 
 | Pipeline | Entrypoint | Kernel Source | Desktop & AI Model | Primary Host Target |
 | :--- | :--- | :--- | :--- | :--- |
-| **WSL2 Live Builder** *(most complete)* | `scripts/wsl_build.sh` | Pre-built Alpine `linux-lts` | Full XFCE 4.18, themes, 6 wallpapers, Firefox ESR, `llama-server` + Qwen2.5 0.5B, `about-arxos`, OverlayFS | Windows 10/11 via WSL2 (`AlpineBuilder`) |
+| **WSL2 Live Builder** *(most complete)* | `scripts/wsl_build.sh` | Compiles Linux `6.12.28` with `config/kernel.config` | Full XFCE 4.18, themes, 6 wallpapers, Firefox ESR, pinned `llama.cpp` `b13016` server + Qwen2.5 0.5B, installer, OverlayFS | Windows 10/11 via WSL2 (`AlpineBuilder`) |
 | **Custom-Kernel Pipeline** | `Makefile` (`make all`) -> `build_kernel.sh` + `bootstrap_rootfs.sh` + `create_iso.sh` | Compiles Linux `6.12.28` with GPG verification & `config/kernel.config` | XFCE, `firefox`, `nmap`, `zenmap`, `ai-daemon` (`MockBackend` unless configured) | Native Linux host (`x86_64`) |
 | **Quick / Container Builder** | `make quick-iso` / `make docker-iso` (`Dockerfile` + `scripts/quick_iso.sh`) | Pre-built Alpine `linux-lts` (`linux-firmware-none`) | XFCE, `firefox`, `nmap`, `zenmap`, `ai_daemon.py` | Docker / native Linux |
 
-> **WSL2 Build Optimization:** `scripts/wsl_build.sh` stages the rootfs on the WSL2 Linux filesystem (`/root/arxos-build`) instead of `/mnt/e` so Linux permissions (`chmod 4755 /usr/bin/sudo`), symlinks, and thousands of kernel modules process cleanly at ext4 speeds before writing the final ISO to Windows (`output/arxos-0.1.0-x86_64.iso`). It also supports `--repack-only` to regenerate initramfs/SquashFS/ISO without re-downloading Alpine packages.
+> **WSL2 Build Optimization:** `scripts/wsl_build.sh` stages the rootfs on the WSL2 Linux filesystem (`/root/arxos-build`) instead of `/mnt/e` so Linux permissions, symlinks, and kernel modules process cleanly at ext4 speeds before writing the final ISO to Windows. It supports `--repack-only` when the existing rootfs was built with the current kernel configuration. The unique live password is saved inside the private WSL workspace at `/root/arxos-build/secrets/arxos-live-credentials.txt` (mode `0600`); read it inside WSL with `cat /root/arxos-build/secrets/arxos-live-credentials.txt`.
 
 ---
 
@@ -228,7 +230,7 @@ The repository provides three ways to produce an ArxOS ISO:
 3. **Strong Security Engineering Blueprint:**
    - Provides concrete, version-controlled hardening artifacts (`config/kernel.config`, `config/sysctl-hardening.conf`, 4 AppArmor profiles, `ebpf_monitor.c`, and `tests/security_audit.sh` with scored JSON/text reporting).
 4. **Writable Live Desktop via OverlayFS:**
-   - Unlike naive SquashFS live images that fail on read-only root errors during init, `wsl_build.sh` pairs read-only SquashFS (`/lower`) with a RAM-backed `tmpfs` (`/upper`) via OverlayFS, allowing package/config edits, logs, and browser sessions to work seamlessly live.
+   - Unlike naive SquashFS live images that fail on read-only root errors during init, `wsl_build.sh` pairs read-only SquashFS (`/lower`) with a RAM-backed `tmpfs` (`/upper`) via OverlayFS, allowing package/config edits, logs, and browser sessions to work cleanly in live mode.
 5. **Multi-Environment Reproducibility:**
    - Supports building from Windows (WSL2), containers (Docker), or native Linux (`Makefile`), complete with SHA-256 verification on both downloaded model weights and generated ISO artifacts.
 6. **Practical Developer Tooling:**
@@ -249,26 +251,25 @@ The repository provides three ways to produce an ArxOS ISO:
 
 An honest engineering overview requires documenting current trade-offs and unfinished areas observed in the codebase:
 
-1. **Divergence Between Build Pipelines (`wsl_build.sh` vs. `Makefile`):**
-   - `wsl_build.sh` (the actively tested live desktop builder) uses Alpine's pre-built `linux-lts` kernel package instead of compiling `config/kernel.config` via `scripts/build_kernel.sh`. As a result, compile-time KSPP flags like `CONFIG_MODULE_SIG_FORCE=y`, `CONFIG_KFENCE=y`, and `CONFIG_UBSAN=y` only apply if you run the custom-kernel `make all` build path.
-   - Package lists also differ: `wsl_build.sh` bundles `NetworkManager`, `firefox-esr`, GTK themes, wallpapers, `llama-server`, and Qwen2.5 0.5B, whereas `bootstrap_rootfs.sh` and `quick_iso.sh` bundle `nmap`, `zenmap`, and `dhcpcd` instead of `NetworkManager`/`llama-server`.
+1. **Build Pipeline Differences:**
+   - The WSL2 full builder and `make all` compile the custom kernel. `quick_iso.sh` and `make quick-iso` still use Alpine's prebuilt `linux-lts` for faster iteration.
+   - Package sets differ: WSL2 bundles `NetworkManager`, Firefox ESR, themes, wallpapers, the local LLM server and model; the native bootstrap and quick builds include `nmap`, `zenmap`, and `dhcpcd`.
    - Service naming differs slightly (`arxos-ai` in `wsl_build.sh` vs `ai-daemon` in `bootstrap_rootfs.sh`).
-2. **AppArmor Boot Parameters & eBPF Monitor Are Not Yet Auto-Enabled in the WSL ISO:**
-   - Although `apparmor`, `apparmor-utils`, and the profiles in `config/apparmor/` are copied to `/etc/apparmor.d/`, `wsl_build.sh`'s bootloader configs (`isolinux.cfg`, `grub.cfg`) do not yet pass `lsm=landlock,lockdown,yama,integrity,apparmor` / `apparmor=1 security=apparmor` on the kernel command line, nor register the `apparmor` OpenRC service.
-   - Similarly, `security/ebpf_monitor.c` is copied to `/opt/arxos/security/ebpf_monitor.c` as source code, rather than being pre-compiled (`clang` + `libbpf`) and launched as a daemon on boot. Running `tests/security_audit.sh` inside a live VM will accurately flag these as warnings/failures until enabled.
-3. **Ephemeral Live Sessions (No Disk Installer Yet):**
-   - All runtime writes go into RAM (`tmpfs` overlay `/upper`). Any files saved, packages installed, or settings modified vanish on reboot. There is currently no guided disk installer or persistent partition overlay.
+2. **Security Services Depend on Kernel Support:**
+   - The ISO builders now pass `apparmor=1` and an explicit LSM order, install the AppArmor OpenRC service and profiles, compile the eBPF monitor in the Alpine rootfs, and enable its OpenRC service. Repack-only builds reuse an unchanged monitor binary.
+   - The monitor uses syscall tracepoints and a BPF ring buffer without requiring target-kernel BTF. It requires `CONFIG_BPF_SYSCALL`, `CONFIG_BPF_EVENTS`, and ring-buffer support; AppArmor requires `CONFIG_SECURITY_APPARMOR`. The custom kernel config enables these options. The quick builder's Alpine kernel must provide them for both services to operate.
+3. **Ephemeral Live Sessions:**
+   - Live changes remain in the RAM-backed `/upper` overlay and disappear on reboot. The desktop includes **Install ArxOS**, and `sudo /usr/local/sbin/arxos-install` starts the disk installer for a persistent installation.
 4. **ISO Footprint Growth (~1.5 GB) vs. Minimalist Goal:**
    - Adding XFCE 4.18, LLVM/Mesa (`llvmpipe` software rendering), full `linux-firmware`, Firefox ESR, and the Qwen2.5 0.5B GGUF model increased the live ISO size to **~1.5 GB** (`1.4 GB` SquashFS) — noticeably larger than the original `< 900 MB` footprint target before the desktop and LLM model were bundled.
 5. **CPU-Only Small LLM Constraints:**
    - `qwen2.5-0.5b-instruct-q4_0.gguf` is small enough to run without a GPU, which makes it widely portable, but 0.5B parameter models have limited reasoning depth and higher latency on low-core VMs (`--threads 2`).
-6. **BIOS-Focused ISO in `wsl_build.sh` & Mixed Alpine Release/Edge Repositories:**
-   - `wsl_build.sh` builds a BIOS-bootable ISOLINUX hybrid ISO (`grub.cfg` is placed in `/boot/grub/grub.cfg`, but `xorriso` in `wsl_build.sh` does not attach an El Torito UEFI `efi.img` partition — UEFI-only machines without CSM/Legacy Boot may not boot that ISO directly).
-   - `wsl_build.sh` temporarily enables Alpine `edge/main` and `edge/community` solely to install `llama-server` onto an Alpine `3.21` rootfs, which can introduce ABI/shared-library drift if `edge` packages evolve independently of `3.21`.
+6. **Pinned AI Runtime Source:**
+   - The WSL2 builder compiles `llama-server` from upstream `b13016`, pinned by commit and archive checksum. This build needs network access and adds a C++ compilation step.
 7. **VirtualBox Wi-Fi Visibility Limitation:**
    - VirtualBox exposes virtual wired Ethernet adapters (`Intel PRO/1000 MT` / `e1000`), not virtual 802.11 Wi-Fi hardware. Inside a VM without USB Wi-Fi passthrough, no wireless interfaces exist to scan local Wi-Fi SSIDs; internet works via Bridged Adapter or NAT Ethernet instead. Wi-Fi scanning requires bare-metal hardware (with supported drivers like `rtw89`) or USB Wi-Fi dongle passthrough.
-8. **Permissive Live Default Credentials & `musl` Compatibility:**
-   - LightDM autologin + default `arxos`/`arxos` credentials with `NOPASSWD: ALL` sudo is convenient for live evaluation, but must be locked down (`passwd`, removing `NOPASSWD`) before any real-world or network-exposed use.
+8. **Live Credentials & `musl` Compatibility:**
+   - Each image build creates a random `arxos` password and records it in a mode `0600` credentials file. LightDM requires a password and sudo is password-protected. The installer asks for a fresh password for the installed system.
    - Using `musl libc` instead of `glibc` improves simplicity and surface reduction, but prebuilt third-party `glibc` Linux binaries (proprietary apps, certain AppImages, CUDA toolchains) will not run out of the box without compatibility wrappers.
 
 ---
@@ -277,19 +278,21 @@ An honest engineering overview requires documenting current trade-offs and unfin
 
 ### Option A: Windows 10/11 via WSL2 (Recommended for the Full Live Desktop ISO)
 
-Ensure you have an Alpine WSL2 environment (e.g., `AlpineBuilder`) with `bash`, `wget`, `squashfs-tools`, `xorriso`, `syslinux`, `cpio`, `gzip`, `python3`, and root access:
+Ensure the Alpine WSL2 environment (e.g., `AlpineBuilder`) has root access and kernel build tools (`gcc`, `make`, `binutils`, `flex`, `bison`, `bc`, `gawk`, `diffutils`, `linux-headers`, `xz`, `openssl`, `openssl-dev`, `gpg`, `perl`, `patch`, `kmod`, `elfutils-dev`), plus `bash`, `wget`, `squashfs-tools`, `xorriso`, `syslinux`, `cpio`, `gzip`, `python3`, and `tar`:
 
 ```powershell
 # Full build (rootfs + packages + Qwen2.5 0.5B + themes + wallpapers + initramfs + ISO)
-wsl -d AlpineBuilder -- bash /mnt/e/custom-linux-distribution/scripts/wsl_build.sh
+wsl -d AlpineBuilder -- bash scripts/wsl_build.sh
 
 # Fast repack (updates scripts, AI files, groups, polkit, initramfs, and ISO without reinstalling apk packages)
-wsl -d AlpineBuilder -- bash /mnt/e/custom-linux-distribution/scripts/wsl_build.sh --repack-only
+wsl -d AlpineBuilder -- bash scripts/wsl_build.sh --repack-only
 ```
 
 Output is written to:
 - `output/arxos-0.1.0-x86_64.iso`
 - `output/arxos-0.1.0-x86_64.iso.sha256`
+- WSL credentials: `/root/arxos-build/secrets/arxos-live-credentials.txt` inside `AlpineBuilder` (mode `0600`)
+- Native/quick build credentials: `output/arxos-live-credentials.txt` (mode `0600`; use `sudo cat` if the build ran as root)
 
 To regenerate the 6 procedural 1920×1080 wallpapers (requires Python `Pillow` and `numpy`):
 
@@ -323,7 +326,7 @@ make clean    # Removes build/ and output/
 1. Create a new VM: **Type:** `Linux`, **Version:** `Other Linux (64-bit)`.
 2. **Memory:** Minimum `2048 MB` (`4096 MB` recommended for smooth XFCE + Firefox + Qwen2.5 inference).
 3. **CPU:** `2+` vCPUs.
-4. **Boot Mode:** Keep **BIOS** (default in VirtualBox; keep *"Enable EFI"* unchecked for ISOs built by `wsl_build.sh`).
+4. **Boot Mode:** BIOS and EFI are supported by the hybrid ISO. Enable **EFI** to exercise UEFI boot.
 5. **Storage:** Attach `output/arxos-0.1.0-x86_64.iso` to the Optical Drive (IDE or SATA).
 6. **Network:**
    - **NAT (default):** Shares host internet automatically (`eth0` + VirtualBox DNS proxy hook `10.0.2.3`).
@@ -334,13 +337,14 @@ make clean    # Removes build/ and output/
 
 1. Verify checksum: `sha256sum -c output/arxos-0.1.0-x86_64.iso.sha256`.
 2. Flash `arxos-0.1.0-x86_64.iso` to a USB drive using Rufus (`DD` mode recommended), `dd`, or BalenaEtcher.
-3. Boot in **Legacy BIOS / CSM** mode (for `wsl_build.sh` ISOs).
+3. Boot in BIOS/CSM or UEFI mode.
 
 ---
 
 ## 8. Using ArxOS Day-to-Day
 
-- **Default Login:** `arxos` / `arxos` (`root` is locked; use `sudo`). LightDM auto-logs into XFCE on graphical boot.
+- **Live Login:** Use username `arxos` and the per-build password saved by the builder. WSL stores it in `/root/arxos-build/secrets/arxos-live-credentials.txt`; native and quick builds store it in `output/arxos-live-credentials.txt`. Root is locked, LightDM shows an authenticated greeter, and sudo asks for the account password.
+- **Install to Disk:** Choose **Install ArxOS** in the XFCE applications menu or run `sudo /usr/local/sbin/arxos-install`. It creates a GPT layout and erases the selected disk after an explicit typed confirmation. The installer supports BIOS and UEFI boot and asks you to set a fresh installed-system password.
 - **AI Assistant (GUI):** Double-click **ArxOS AI Assistant** on the desktop (`/usr/local/bin/arxos-ai-gui`). Press `Ctrl+Enter` to send prompts.
 - **AI Assistant (CLI):**
   ```bash
@@ -363,11 +367,10 @@ make clean    # Removes build/ and output/
   # Or structured JSON output:
   sudo bash /path/to/tests/security_audit.sh --json
   ```
-- **Compiling & Running the eBPF Monitor (on Linux headers/libbpf host):**
+- **Rebuilding the eBPF Monitor in an Existing Alpine Rootfs:**
   ```bash
-  clang -g -O2 -target bpf -D__TARGET_ARCH_x86 -I/usr/include/bpf -c security/ebpf_monitor.c -o ebpf_monitor.bpf.o
-  clang -g -O2 -Wall -I/usr/include/bpf -DUSERSPACE_LOADER security/ebpf_monitor.c -o ebpf_monitor -lbpf -lelf -lz
-  sudo ./ebpf_monitor
+  # Run as root after the Alpine rootfs has been bootstrapped.
+  sudo bash scripts/install_security.sh build/rootfs "$(pwd)"
   ```
 
 ---
@@ -398,12 +401,20 @@ custom-linux-distribution/
 │   ├── bootstrap_rootfs.sh         # Native Linux Alpine 3.21 rootfs bootstrap script
 │   ├── create_iso.sh               # Native hybrid ISO generator
 │   ├── quick_iso.sh                # Prebuilt-kernel quick ISO builder (used by Docker / Linux)
+│   ├── install_security.sh         # Compile monitor and enable AppArmor/eBPF OpenRC services in rootfs
+│   ├── arxos-install.sh            # Interactive persistent disk installer
+│   ├── build_llama_server.sh       # Build pinned upstream llama.cpp without Edge repositories
+│   ├── create_efi_boot_image.sh    # Build the ISO's UEFI El Torito image
+│   ├── create_live_initramfs.sh    # Build the live initramfs with storage modules
+│   ├── configure_live_account.sh   # Generate a unique live password and remove autologin
+│   ├── install_live_installer.sh   # Add the installer command and desktop entry
+│   ├── init.d/arxos-ebpf-monitor   # OpenRC service for the eBPF monitor
 │   ├── setup_wifi.sh               # Interactive CLI wpa_supplicant + DHCP Wi-Fi setup helper
 │   └── generate_wallpapers.py      # Procedural 1920x1080 PIL/NumPy wallpaper generator
 ├── assets/
 │   └── wallpapers/                 # 6 dark-themed 1080p wallpapers (midnight, aurora, circuit, mountain, gradient, nebula)
 ├── security/
-│   └── ebpf_monitor.c              # eBPF CO-RE execve/connect/openat syscall monitor + libbpf loader
+│   └── ebpf_monitor.c              # eBPF execve/connect/openat tracepoints + libbpf loader
 ├── ai/
 │   ├── ai_daemon.py                # Asyncio Unix socket LLM daemon (llama.cpp / Ollama / Mock backends)
 │   ├── ai_gui.py                   # Native GTK3 local AI chat client
@@ -424,4 +435,4 @@ custom-linux-distribution/
 | **Mid October 2026** | **First Boot Debugging** | Fixed VirtualBox boot panics (`CRLF` in `/init`, missing `ld-musl-x86_64.so.1`, missing storage/CD drivers in initramfs). |
 | **Late October 2026** | **Desktop, AI & Branding (`v0.1.0`)** | Integrated XFCE 4.18, LightDM, NetworkManager, Polkit permissions, bundled Qwen2.5 0.5B + `llama-server`, OverlayFS writable root, Firefox ESR, GTK themes, 6 custom wallpapers, Abhinav Kumar branding, and `About ArxOS` app. |
 | **November 2026** | **Networking & Timeline Policy** | Interface-agnostic NetworkManager profile, fallback DNS (`8.8.8.8`, `1.1.1.1`), and mandatory OS timeline updates on every change. |
-| **December 2026** | **Documentation, Timeline Fix & Final Build** | Authored complete OS guide (`GUIDE.md`), synchronized `README.md` and `os-release` (`hashtagger01/arxos`), fixed Pango markup escaping in `about_arxos.py`, prepared Git release commit, and built the final `1.5G` v0.1.0 ISO. |
+| **December 2026** | **Documentation, Timeline Fix & Final Build** | Completed full architecture documentation (`GUIDE.md`), synchronized `README.md` and `os-release` (`hashtagger01/arxos`), fixed Pango markup escaping in `about_arxos.py`, and built the `1.5G` v0.1.0 ISO. |
