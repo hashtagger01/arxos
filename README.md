@@ -15,31 +15,39 @@ ArxOS is built around three core design goals:
 
 ## Architecture
 
-```text
-+-------------------------------------------------------------+
-|                         User Space                          |
-|  +-----------------+  +-----------------+  +-------------+  |
-|  |     ash/bash    |  |  AI API Socket  |  |  User Apps  |  |
-|  +-----------------+  +-----------------+  +-------------+  |
-|          |                     |                  |         |
-|  +-------------------------------------------------------+  |
-|  |       AI Daemon (llama.cpp) / Core Services           |  |
-|  +-------------------------------------------------------+  |
-|          |                     |                  |         |
-|  +-------------------------------------------------------+  |
-|  |                   Init System (OpenRC)                |  |
-|  +-------------------------------------------------------+  |
-+-------------------------------------------------------------+
-|                        Kernel Space                         |
-|  +-------------------------------------------------------+  |
-|  |      Security Layer (AppArmor, KSPP, eBPF)            |  |
-|  +-------------------------------------------------------+  |
-|          |                     |                  |         |
-|  +-------------------------------------------------------+  |
-|  |                Linux Kernel (6.12 LTS)                |  |
-|  +-------------------------------------------------------+  |
-+-------------------------------------------------------------+
+```mermaid
+flowchart TB
+    subgraph UserSpace["User Space (Alpine Linux / musl libc)"]
+        Shell["ash / bash + XFCE 4.18"]
+        GUI["GTK3 AI GUI (ai_gui.py) & About Viewer"]
+        App["AppArmor-Confined Apps<br/>(Firefox, Nmap, Zenmap, Default)"]
+    end
+
+    subgraph IPC["Isolated IPC & Services (OpenRC)"]
+        Sock["Unix Domain Socket<br/>(/run/arxos/ai-daemon.sock)"]
+        Daemon["ai_daemon.py + llama-server (Offline GGUF)"]
+        Audit["security_audit.sh + arxos-ebpf-monitor"]
+    end
+
+    subgraph Kernel["Hardened Linux 6.12 LTS Kernel"]
+        Sec["KSPP Flags · sysctl Lockdown · AppArmor MAC"]
+        EBPF["ebpf_monitor.c (execve, connect, sensitive openat)"]
+    end
+
+    GUI & Shell --> Sock --> Daemon
+    App & Daemon --> Sec
+    Kernel --> EBPF --> Audit
 ```
+
+## Threat Model & Security Controls
+
+| Threat Vector | Mitigation Implemented | Artifact |
+| :--- | :--- | :--- |
+| Remote exploitation of local LLM HTTP server | Binds local inference daemon behind Unix domain socket `/run/arxos/ai-daemon.sock` rather than a listening TCP port | [`ai/ai_daemon.py`](ai/ai_daemon.py), `scripts/init.d/arxos-llm` |
+| Lateral movement from browser / network recon tools | Enforces Mandatory Access Control profiles restricting filesystem and capability scopes | [`config/apparmor/`](config/apparmor) (`firefox`, `nmap`, `zenmap`, `profile-default`) |
+| Credential access (`/etc/shadow`) or `/tmp` payload execution | Streams kernel `execve`, `connect`, and sensitive `openat` syscalls to structured telemetry logs | [`security/ebpf_monitor.c`](security/ebpf_monitor.c) |
+| Kernel information leaks & unprivileged BPF/ptrace abuse | Applies KSPP config flags (`KASLR`, module checks) and `kptr_restrict=2`, `yama.ptrace_scope=2`, `unprivileged_bpf_disabled=1` | [`config/kernel.config`](config/kernel.config), [`config/sysctl-hardening.conf`](config/sysctl-hardening.conf) |
+| Configuration drift after build or install | Scores active hardening state in terminal or `--json` modes | [`tests/security_audit.sh`](tests/security_audit.sh) |
 
 ## Directory Structure
 
