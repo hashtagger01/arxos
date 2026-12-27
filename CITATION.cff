@@ -1,0 +1,35 @@
+cff-version: 1.2.0
+title: "ArxOS: Hardened Alpine Linux Distribution with eBPF Telemetry and Offline Local AI"
+message: "If you use ArxOS or reference its architecture, please cite it using this metadata."
+type: software
+authors:
+  - given-names: Abhinav
+    family-names: Kumar
+    email: abhinavkrai0@gmail.com
+    affiliation: "Quantum University, Roorkee"
+repository-code: "https://github.com/hashtagger01/arxos"
+url: "https://abhinav-cyber-portfolio.vercel.app/projects/arxos-hardened-linux"
+license: GPL-3.0
+version: "0.1.0"
+date-released: "2026-12-27"
+keywords:
+  - ArxOS
+  - Alpine Linux
+  - Linux kernel hardening
+  - KSPP
+  - AppArmor
+  - eBPF
+  - offline LLM
+  - OpenRC
+  - cybersecurity
+preferred-citation:
+  type: article
+  authors:
+    - given-names: Abhinav
+      family-names: Kumar
+  title: "ArxOS: Architecture, Security Hardening Review, and Offline AI Subsystem Design of a Minimal Alpine-Based Linux Distribution"
+  year: 2026
+  month: 12
+  institution:
+    name: "Quantum University, Roorkee"
+  url: "https://abhinav-cyber-portfolio.vercel.app/papers/arxos-architecture-review"
