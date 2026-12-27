@@ -28,8 +28,11 @@ preferred-citation:
     - given-names: Abhinav
       family-names: Kumar
   title: "ArxOS: Architecture, Security Hardening Review, and Offline AI Subsystem Design of a Minimal Alpine-Based Linux Distribution"
+  doi: "10.5281/zenodo.25680227"
   year: 2026
   month: 12
+  publisher:
+    name: "Zenodo"
   institution:
     name: "Quantum University, Roorkee"
-  url: "https://abhinav-cyber-portfolio.vercel.app/papers/arxos-architecture-review"
+  url: "https://doi.org/10.5281/zenodo.25680227"
